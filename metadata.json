@@ -1,0 +1,6 @@
+{
+  "name": "JavaFarmer Studio",
+  "description": "Multi-language automation workbench for The Farmer Was Replaced featuring Python, full OOP Java, RStudio analytics & plots, live Cloudflare D1-style SQLite studio, extended language unlock trees, and a Linux/Omarchy Proton external editor guide.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
