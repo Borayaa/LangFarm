@@ -51,9 +51,9 @@ namespace JavaFarmer.Plugin.Sql
         public Dictionary<string, double> Resources = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, int> UpgradeLevels = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         public List<(int X, int Y, string Ground, string Crop, int GrowthPct, double Water, bool IsReady, int Petals)> Tiles =
-            new List<(int, int, string, string, int, double, bool, int)>();
+            new List<(int X, int Y, string Ground, string Crop, int GrowthPct, double Water, bool IsReady, int Petals)>();
         public List<(int DroneId, int X, int Y, string Hat, string ActiveFile, bool IsRunning)> Drones =
-            new List<(int, int, string, string, string, bool)>();
+            new List<(int DroneId, int X, int Y, string Hat, string ActiveFile, bool IsRunning)>();
     }
 
     /// <summary>

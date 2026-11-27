@@ -6,7 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 
-namespace JavaFarmer.Compiler.Languages.Sql
+namespace JavaFarmer.Compiler
 {
     public sealed class SqlLanguage : LanguageBase
     {

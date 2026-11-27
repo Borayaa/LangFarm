@@ -1,7 +1,5 @@
 using System.Linq;
 using JavaFarmer.Compiler;
-using JavaFarmer.Compiler.Languages.Java;
-using JavaFarmer.Compiler.Languages.Sql;
 using Xunit;
 
 namespace JavaFarmer.Compiler.Tests

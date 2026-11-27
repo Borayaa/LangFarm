@@ -12,7 +12,7 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 
-namespace JavaFarmer.Compiler.Languages.Java
+namespace JavaFarmer.Compiler
 {
     public sealed class JavaOopResult
     {

@@ -472,7 +472,7 @@ namespace JavaFarmer.Plugin
             ci.onValueChanged.AddListener(val => HandleNativeCodeValueChanged(cw, ci, val));
         }
 
-        private static void HandleNativeCodeValueChanged(CodeWindow cw, TMP_InputField ci, string currText)
+        private static void HandleNativeCodeValueChanged(CodeWindow cw, TMPro.CodeInputField ci, string currText)
         {
             if (inPairEdit) return;
             try
