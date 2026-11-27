@@ -1,0 +1,69 @@
+@java_oop_classes = Java OOP: Classes & Constructors
+@unlock_descr_java_oop_classes = Define classes with fields, constructors, and `new` object instances in `.java` files.
+
+`id = oop_new_instance("Drone")`
+@java_oop_encapsulation = Java OOP: Encapsulation
+@unlock_descr_java_oop_encapsulation = Protect object state with `private` fields, `this.` references, getters, setters, and range guards.
+
+`clamped = oop_field_guard(water, 0, 1)`
+@java_oop_interfaces = Java OOP: Interfaces
+@unlock_descr_java_oop_interfaces = Declare `interface` contracts and enforce `implements` methods at compile time.
+
+`ok = oop_verify_contract("HarvestDrone", "Harvester")`
+@java_oop_inheritance = Java OOP: Inheritance
+@unlock_descr_java_oop_inheritance = Reuse and extend classes with `extends`, `super(...)`, and polymorphic method overrides.
+
+`sig = oop_super_dispatch("BaseDrone", "harvest")`
+@java_jdbc_sql = Java JDBC & FarmDB SQL
+@unlock_descr_java_jdbc_sql = Query the live farm SQLite database directly from Java using `FarmDB.query(...)` or `DriverManager.getConnection(...)`.
+
+`yield = java_sql_scalar_num("SELECT current_yield FROM crops WHERE id = 'Grass'")`
+@polyglot_java_r_sql = Tri-Language Bridge: Java + R + SQL
+@unlock_descr_polyglot_java_r_sql = Combine Java OOP, SQLite queries, and RStudio analytics in one pipeline (`RBridge.sqlPlot`, `Polyglot.publish`, `polyglot_eval_lm`). Powered by Sunflowers (`Items.Power`).
+
+`RBridge.sqlPlot("Crop Yields", "SELECT id, current_yield FROM crops ORDER BY current_yield DESC")`
+@java_oop_streams = Java OOP: Streams & Pipelines
+@unlock_descr_java_oop_streams = Aggregate farm metrics cleanly with functional stream sums and object pipelines.
+
+`total = java_stream_sum("10,20,30")`
+@r_studio_dataframes = RStudio: Data Frames
+@unlock_descr_r_studio_dataframes = Unlock the floating RStudio Workbench (`F8`) with Environment, Data Viewer, Console, and 6-number `summary()`.
+
+`open_rstudio()`
+@r_studio_plots = RStudio: Base Plots
+@unlock_descr_r_studio_plots = Render live barplots, line/scatter plots, histograms, and boxplots directly in the RStudio Plots pane.
+
+`r_barplot("Grass Yield", "Base,Upgraded", "1,10", "Hay")`
+@r_studio_ggplot2 = RStudio: ggplot2 Charts
+@unlock_descr_r_studio_ggplot2 = Create layered `ggplot2`-styled visual comparisons of crop yields and resources.
+
+`r_ggplot("Yields", "Grass,Carrot", "10,1", "Amount")`
+@r_studio_stats_lm = RStudio: Linear Models (lm)
+@unlock_descr_r_studio_stats_lm = Fit ordinary least squares regressions (`lm(y ~ x)`) to inspect slope and R-squared.
+
+`r2 = r_lm_r2("1,2,3,4", "2,4,6,8")`
+@r_studio_dbi_sql = RStudio: DBI & RSQLite Bridge
+@unlock_descr_r_studio_dbi_sql = Query the live farm SQLite tables straight from R into RStudio data frames and plots.
+
+`con = r_db_connect(":memory:")`
+@sql_sqlite_core = SQL: SQLite & Cloudflare D1 Studio
+@unlock_descr_sql_sqlite_core = Run `.sql` files and open the floating Cloudflare D1 SQLite Studio (`F7`) filled with live farm tables.
+
+`open_d1_studio()`
+@sql_joins_costs = SQL: JOINs & Planting Costs
+@unlock_descr_sql_joins_costs = Join `crops`, `planting_costs`, and `player_resources` to calculate seed costs (e.g. Carrot = 2 Hay + 2 Wood).
+
+`hay_needed = sql_crop_cost("Carrot", "Hay")`
+@sql_aggregations = SQL: Aggregations & Yields
+@unlock_descr_sql_aggregations = Group and compare base vs upgraded harvest yields (e.g. Grass = 1 Hay base, 10 Hay upgraded).
+
+`grass_yield = sql_crop_yield("Grass")`
+@sql_views_cte = SQL: Views & CTEs
+@unlock_descr_sql_views_cte = Build structured `WITH` common table expressions and inspect live table sizes across your farm database.
+
+`rows = sql_table_rows("crops")`
+@sql_window_d1_studio = SQL: Window Functions & D1 Explain
+@unlock_descr_sql_window_d1_studio = Rank crops with `OVER (...)` analytics and inspect Cloudflare D1 query execution plans.
+
+`plan = sql_d1_explain("SELECT * FROM crops")`
+@item_descr_mastery_token = Earned by mastering Java OOP, RStudio analytics, and SQLite D1 queries.
