@@ -33,7 +33,6 @@ namespace JavaFarmer.Plugin
         private static GameObject panel;
         private static ColoredButton applyButton;
         private static ColoredButton languageButton;
-        private static ColoredButton editorPresetButton;
         private static ColoredButton autoCloseButton;
         private static readonly Dictionary<string, ColoredButton> extensionButtons = new Dictionary<string, ColoredButton>();
         private static string pendingLanguage;
@@ -54,7 +53,6 @@ namespace JavaFarmer.Plugin
             panel = null;
             applyButton = null;
             languageButton = null;
-            editorPresetButton = null;
             autoCloseButton = null;
             extensionButtons.Clear();
             titlePage = Field<GameObject>(m, "titlePage");
@@ -195,12 +193,9 @@ namespace JavaFarmer.Plugin
                 "Language of new files and of the docs, tooltips and unlock boxes. Every file has its own language, chosen by its extension: " +
                 "rename a file to main.java, utils.rs or bot.py to change it. Changing the default never changes your existing files.",
                 "for new files and the docs; a file's extension (main.java, bot.py) sets its own language", CycleLanguage);
-            editorPresetButton = AddRow(rowPrefab, container, "code editor style",
-                "Pick your IDE Workbench [F6] preset: IntelliJ IDEA (Darcula, Alt+1 Project, Live Templates), VS Code (Dark+, Ctrl+B Explorer, Ctrl+P), or LazyVim (TokyoNight, modal NORMAL/INSERT, Neo-tree <Space>e, Telescope <Space>ff). Applies immediately.",
-                "IntelliJ IDEA / VS Code / LazyVim keymaps, file explorer & theme for the F6 IDE Workbench", CycleEditorPreset);
             autoCloseButton = AddRow(rowPrefab, container, "auto-close brackets",
-                "Automatically inserts matching ), }, ], \" and ' when typing (, {, [, \" or ' in any code window or the F6 IDE Workbench. Applies immediately.",
-                "auto-pair (), {}, [], \"\" and '' in all code editors", ToggleAutoClosePairs);
+                "Automatically inserts matching ), }, ], \" and ' when typing (, {, [, \" or ', and deletes the matching closer when backspacing the opener, in every code window and the VS Code screen [F6]. Applies immediately.",
+                "auto-pair and auto-delete (), {}, [], \"\" and '' in all code editors", ToggleAutoClosePairs);
             foreach (var ext in ExtensionRegistry.All)
             {
                 var e = ext;
@@ -303,15 +298,9 @@ namespace JavaFarmer.Plugin
             Refresh();
         }
 
-        private static void CycleEditorPreset()
-        {
-            Editor.IdeEditorProfile.Cycle();
-            Refresh();
-        }
-
         private static void ToggleAutoClosePairs()
         {
-            Editor.IdeEditorProfile.AutoClosePairs = !Editor.IdeEditorProfile.AutoClosePairs;
+            Editor.EditorSettings.AutoClosePairs = !Editor.EditorSettings.AutoClosePairs;
             Refresh();
         }
 
@@ -330,8 +319,7 @@ namespace JavaFarmer.Plugin
         private static void Refresh()
         {
             if (languageButton != null) languageButton.Text = NameOf(pendingLanguage) + (pendingLanguage != ActiveLanguage.Id ? " *" : "");
-            if (editorPresetButton != null) editorPresetButton.Text = Editor.IdeEditorProfile.Current.DisplayName;
-            if (autoCloseButton != null) autoCloseButton.Text = Editor.IdeEditorProfile.AutoClosePairs ? "Enabled" : "Disabled";
+            if (autoCloseButton != null) autoCloseButton.Text = Editor.EditorSettings.AutoClosePairs ? "Enabled" : "Disabled";
             foreach (var kv in extensionButtons)
             {
                 bool on = pendingExtensions.TryGetValue(kv.Key, out var v) && v;

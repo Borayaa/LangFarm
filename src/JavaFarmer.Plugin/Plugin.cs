@@ -1,11 +1,14 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
 using HarmonyLib;
 using JavaFarmer.Plugin.Editor;
 using JavaFarmer.Plugin.Extensions;
+using JavaFarmer.Plugin.NativeUI;
 using JavaFarmer.Plugin.Sql;
 
 namespace JavaFarmer.Plugin
@@ -36,13 +39,9 @@ namespace JavaFarmer.Plugin
             var languageConfig = Config.Bind(ActiveLanguage.Section, ActiveLanguage.Key, ActiveLanguage.DefaultId, ActiveLanguage.ConfigDescription());
             ActiveLanguage.Initialize(languageConfig.Value, id => languageConfig.Value = id);
 
-            var editorPresetConfig = Config.Bind(IdeEditorProfile.Section, IdeEditorProfile.PresetKey, IdeEditorProfile.DefaultPresetId,
-                "Code editor profile for the F6 IDE Workbench: intellij, vscode, or lazyvim.");
-            var autoCloseConfig = Config.Bind(IdeEditorProfile.Section, IdeEditorProfile.AutoCloseKey, true,
-                "Automatically insert closing ), }, ], \" and ' in code windows and the IDE Workbench.");
-            IdeEditorProfile.Initialize(
-                editorPresetConfig.Value, v => editorPresetConfig.Value = v,
-                autoCloseConfig.Value, v => autoCloseConfig.Value = v);
+            var autoCloseConfig = Config.Bind(EditorSettings.Section, EditorSettings.AutoCloseKey, true,
+                "Automatically insert and backspace-delete matching (), {}, [], \"\" and '' pairs in code windows and the VS Code screen.");
+            EditorSettings.Initialize(autoCloseConfig.Value, v => autoCloseConfig.Value = v);
 
             ExtensionRegistry.Init(Config);
 
@@ -73,7 +72,7 @@ namespace JavaFarmer.Plugin
                 int blockedNet = OfflineNetworkGuard.Apply(harmony);
                 Logger.LogInfo("JavaFarmer " + Version + ": " + n + " patches applied, " + blockedNet +
                     " offline/leaderboard guards active. Default language: " + ActiveLanguage.Current?.DisplayName +
-                    ", Editor: " + IdeEditorProfile.Current.DisplayName + ". All leaderboards & outbound network traffic are disabled.");
+                    ". All leaderboards & outbound network traffic are disabled.");
 
                 try
                 {
@@ -90,15 +89,12 @@ namespace JavaFarmer.Plugin
                 };
                 GamePatches.ReloadStrings();
 
-                // Bind live MainSim.Inst inventory & unlocks snapshot into the SQLite engine
+                // Bind live MainSim.Inst world, drones, inventory & unlocks snapshot into the SQLite engine
                 FarmSqliteEngine.Instance.LiveSnapshotProvider = BuildLiveFarmSnapshot;
 
-                IdeWorkbenchWindow.EnsureCreated();
-                D1SqlStudioWindow.EnsureCreated();
-                RStudio.RStudioFloatingWindow.EnsureCreated();
+                NativeStudioHost.EnsureCreated();
                 InfoLanguagePicker.EnsureCreated();
-                Logger.LogInfo("Floating tools ready: IDE Workbench [F6] (" + IdeEditorProfile.Current.DisplayName +
-                    "), Cloudflare D1 SQL Studio [F7], RStudio Workbench [F8], Info Language Picker [F9].");
+                Logger.LogInfo("Native Studio HUD ready: ++ VS Code [F6], R RStudio [F8], SQL Beekeeper Studio [F7], Info Language button beside Back [F9].");
             }
             catch (Exception e)
             {
@@ -113,7 +109,13 @@ namespace JavaFarmer.Plugin
             if (ms == null) return null;
 
             var snap = new FarmSnapshot();
-            string[] trackedItems = { "hay", "wood", "carrot", "pumpkin", "cactus", "power", "gold", "water", "fertilizer", "weird_substance", "mastery_token" };
+            try { snap.SaveName = OptionHolder.GetString("activeSave", "Save0"); } catch { snap.SaveName = "Save0"; }
+
+            string[] trackedItems =
+            {
+                "hay", "wood", "carrot", "pumpkin", "cactus", "power", "gold",
+                "water", "fertilizer", "weird_substance", "bone", "mastery_token"
+            };
             foreach (var item in trackedItems)
             {
                 try
@@ -127,8 +129,9 @@ namespace JavaFarmer.Plugin
             string[] trackedUnlocks =
             {
                 "grass", "trees", "carrots", "pumpkins", "cactus", "sunflowers", "expand", "speed", "watering",
+                "fertilizer", "mazes", "dinosaurs", "polyculture", "megafarm", "hats",
                 "java_oop_classes", "java_oop_encapsulation", "java_oop_interfaces", "java_oop_inheritance",
-                "java_jdbc_sql", "polyglot_java_r_sql", "r_studio_dataframes", "r_studio_plots",
+                "java_oop_streams", "java_jdbc_sql", "polyglot_java_r_sql", "r_studio_dataframes", "r_studio_plots",
                 "r_studio_ggplot2", "r_studio_stats_lm", "r_studio_dbi_sql",
                 "sql_sqlite_core", "sql_joins_costs", "sql_aggregations", "sql_views_cte", "sql_window_d1_studio"
             };
@@ -140,7 +143,77 @@ namespace JavaFarmer.Plugin
                 }
                 catch { }
             }
+
+            // Safely reflect world size, speed, drones, and live tiles from MainSim.Inst if accessible
+            try
+            {
+                int expandLvl = snap.UpgradeLevels.TryGetValue("expand", out var el) ? el : 0;
+                snap.WorldSize = expandLvl <= 0 ? 1 : (expandLvl == 1 ? 3 : Math.Min(32, expandLvl + 2));
+                int speedLvl = snap.UpgradeLevels.TryGetValue("speed", out var sl) ? sl : 0;
+                snap.SpeedFactor = Math.Pow(1.5, Math.Max(0, speedLvl));
+
+                var simObj = ReadMember(ms, "sim") ?? ms;
+                var gridObj = ReadMember(simObj, "grid") ?? ReadMember(ms, "grid");
+                if (gridObj != null)
+                {
+                    int w = ReadInt(gridObj, "width", ReadInt(gridObj, "sizeX", ReadInt(gridObj, "Size", 0)));
+                    if (w > 0) snap.WorldSize = w;
+                }
+
+                // Try reading live drones list
+                var dronesObj = ReadMember(simObj, "drones") ?? ReadMember(ms, "drones");
+                if (dronesObj is IEnumerable droneEnum)
+                {
+                    int idx = 0;
+                    foreach (var d in droneEnum)
+                    {
+                        if (d == null) continue;
+                        var pos = ReadMember(d, "pos") ?? ReadMember(d, "position");
+                        int dx = pos != null ? ReadInt(pos, "x", 0) : ReadInt(d, "x", 0);
+                        int dy = pos != null ? ReadInt(pos, "y", 0) : ReadInt(d, "y", 0);
+                        string hat = ReadString(d, "hat", ReadString(d, "currentHat", "Straw_Hat"));
+                        string prog = ReadString(d, "programName", ReadString(d, "fileName", "main"));
+                        snap.Drones.Add((
+                            idx++,
+                            dx,
+                            dy,
+                            string.IsNullOrEmpty(hat) ? "Straw_Hat" : hat,
+                            string.IsNullOrEmpty(prog) ? "main" : prog,
+                            true
+                        ));
+                    }
+                }
+            }
+            catch { }
+
             return snap;
+        }
+
+        private static object ReadMember(object obj, string name)
+        {
+            if (obj == null) return null;
+            var t = obj.GetType();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.IgnoreCase;
+            var f = t.GetField(name, flags);
+            if (f != null) return f.GetValue(obj);
+            var p = t.GetProperty(name, flags);
+            if (p != null && p.GetIndexParameters().Length == 0) return p.GetValue(obj);
+            return null;
+        }
+
+        private static int ReadInt(object obj, string name, int fallback)
+        {
+            var v = ReadMember(obj, name);
+            if (v is int i) return i;
+            if (v is float fl) return (int)fl;
+            if (v is double d) return (int)d;
+            return fallback;
+        }
+
+        private static string ReadString(object obj, string name, string fallback)
+        {
+            var v = ReadMember(obj, name);
+            return v != null ? v.ToString() : fallback;
         }
     }
 }

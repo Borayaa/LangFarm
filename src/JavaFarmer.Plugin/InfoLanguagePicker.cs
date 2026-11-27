@@ -1,20 +1,25 @@
 // Multi-Language Info / Docs Window Picker for JavaFarmer.Plugin
-// Automatically docks a visible language selector bar directly above any open in-game Info Window
-// (DocsWindow) so the player can view docs in Python, Java, C, C++, C#, Rust, Zig, JS, R, or SQL
-// independently of the global default coding language (ActiveLanguage.Id), and reloads open Info
-// Windows live on click. Also toggleable/pinnable manually with F9.
+// Uses the game's OWN native Back button system inside DocsWindow: clones the DocsWindow Back
+// ColoredButton right beside the Back button (zero floating IMGUI windows) so players can switch
+// documentation language independently of ActiveLanguage.Id (also cycles on F9).
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using JavaFarmer.Compiler;
+using JavaFarmer.Plugin.NativeUI;
+using TMPro;
 using UnityEngine;
+using UnityEngine.UI;
+using Object = UnityEngine.Object;
 
 namespace JavaFarmer.Plugin
 {
     public sealed class InfoLanguagePicker : MonoBehaviour
     {
         public static InfoLanguagePicker Instance { get; private set; }
+
+        public const string NativeButtonName = "JavaFarmer_DocsLangButton";
 
         /// <summary>
         /// Null or "auto" means follow ActiveLanguage.Id; otherwise holds a specific language id
@@ -24,15 +29,14 @@ namespace JavaFarmer.Plugin
 
         public static event Action<string> DocsLanguageChanged;
 
-        /// <summary>Manual pin/toggle via F9 (even when no DocsWindow is open).</summary>
-        public bool Visible;
-        public KeyCode ToggleKey = KeyCode.F9;
+        public KeyCode CycleKey = KeyCode.F9;
 
         private sealed class TrackedDocs
         {
             public Component Component;
             public string LastDoc;
             public float LastTouched;
+            public ColoredButton LangButton;
         }
 
         private static readonly object trackLock = new object();
@@ -42,11 +46,7 @@ namespace JavaFarmer.Plugin
         private static MethodInfo cachedOnSettingChangedMethod;
         private static bool reloadInProgress;
 
-        private Rect barRect = new Rect(220, 12, 860, 58);
-        private bool userDragged;
         private float nextScanTime;
-        private GUIStyle headerLabelStyle;
-        private GUIStyle buttonStyle;
 
         public static string EffectiveLanguage(string fallbackActiveLanguageId)
         {
@@ -78,7 +78,51 @@ namespace JavaFarmer.Plugin
                 Log.Warn("InfoLanguagePicker DocsLanguageChanged listener failed: " + ex.Message);
             }
 
+            UpdateAllButtonLabels();
             ReloadAllOpenDocsWindows();
+        }
+
+        /// <summary>Cycles through Auto -> Python -> Java -> ... -> R -> SQL -> Auto (Shift resets to Auto).</summary>
+        public static void CycleDocsLanguage(bool resetToAuto = false)
+        {
+            if (resetToAuto)
+            {
+                SetDocsLanguage(null);
+                return;
+            }
+            var langs = GetSupportedLanguages();
+            if (langs.Count == 0) { SetDocsLanguage(null); return; }
+
+            if (string.IsNullOrEmpty(SelectedDocsLanguageId))
+            {
+                SetDocsLanguage(langs[0].Id);
+                return;
+            }
+
+            int idx = -1;
+            for (int i = 0; i < langs.Count; i++)
+            {
+                if (string.Equals(langs[i].Id, SelectedDocsLanguageId, StringComparison.OrdinalIgnoreCase))
+                {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0 || idx + 1 >= langs.Count)
+                SetDocsLanguage(null); // wrap back to Auto
+            else
+                SetDocsLanguage(langs[idx + 1].Id);
+        }
+
+        public static string CurrentButtonLabel()
+        {
+            if (string.IsNullOrEmpty(SelectedDocsLanguageId))
+            {
+                var active = ActiveLanguage.Resolve(ActiveLanguage.Id);
+                return "Auto (" + ShortDisplayLabel(active) + ")";
+            }
+            var chosen = Languages.Get(SelectedDocsLanguageId);
+            return chosen != null ? ShortDisplayLabel(chosen) : SelectedDocsLanguageId.ToUpperInvariant();
         }
 
         /// <summary>Records an open DocsWindow and the page it is loading (called from DocsWindow.LoadDoc prefix).</summary>
@@ -102,11 +146,16 @@ namespace JavaFarmer.Plugin
             }
         }
 
-        /// <summary>Called after DocsWindow.LoadDoc finishes so the picker is ensured and docked.</summary>
+        /// <summary>Called after DocsWindow.LoadDoc finishes: attaches a native button beside the Back button.</summary>
         public static void OnDocsWindowLoaded(object docsWindow, string doc)
         {
             TrackWindow(docsWindow, doc);
-            try { EnsureCreated(); } catch { }
+            try
+            {
+                EnsureCreated();
+                AttachNativeButtonBesideBack(docsWindow as Component);
+            }
+            catch { }
         }
 
         public static void EnsureCreated()
@@ -115,6 +164,168 @@ namespace JavaFarmer.Plugin
             var go = new GameObject("JavaFarmer_InfoLanguagePicker");
             DontDestroyOnLoad(go);
             Instance = go.AddComponent<InfoLanguagePicker>();
+        }
+
+        private void Update()
+        {
+            if (Input.GetKeyDown(CycleKey))
+            {
+                bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+                CycleDocsLanguage(resetToAuto: shift);
+            }
+
+            if (Time.unscaledTime >= nextScanTime)
+            {
+                nextScanTime = Time.unscaledTime + 0.5f;
+                DiscoverOpenDocsWindows();
+            }
+        }
+
+        // ------------------------------------------------------------------ Native button injection beside DocsWindow Back button
+
+        private static void AttachNativeButtonBesideBack(Component docsComp)
+        {
+            if (docsComp == null || docsComp.gameObject == null) return;
+
+            TrackedDocs tracked;
+            lock (trackLock)
+            {
+                tracked = trackedWindows.FirstOrDefault(t => ReferenceEquals(t.Component, docsComp));
+            }
+
+            var existingTf = FindChildRecursive(docsComp.transform, NativeButtonName);
+            if (existingTf != null)
+            {
+                var existingBtn = existingTf.GetComponent<ColoredButton>();
+                if (tracked != null) tracked.LangButton = existingBtn;
+                UpdateButtonVisual(existingBtn);
+                return;
+            }
+
+            GameObject backBtnGo = FindBackButtonInDocsWindow(docsComp.transform);
+            if (backBtnGo == null) return;
+
+            var parent = backBtnGo.transform.parent;
+            if (parent == null) return;
+
+            var cloned = NativeUiFactory.CloneNativeButton(
+                backBtnGo,
+                parent,
+                NativeButtonName,
+                CurrentButtonLabel(),
+                "Info Window Language (click to cycle; Shift+click for Auto) [F9]",
+                () =>
+                {
+                    bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+                    CycleDocsLanguage(resetToAuto: shift);
+                });
+
+            if (cloned == null) return;
+
+            // Place right beside the Back button using the parent's layout system (or sibling RectTransform offset)
+            cloned.transform.SetSiblingIndex(backBtnGo.transform.GetSiblingIndex() + 1);
+
+            var hlg = parent.GetComponent<HorizontalLayoutGroup>();
+            var rt = cloned.GetComponent<RectTransform>();
+            var backRt = backBtnGo.GetComponent<RectTransform>();
+
+            if (rt != null && backRt != null)
+            {
+                float targetW = Mathf.Max(backRt.rect.width, 92f);
+                if (hlg == null)
+                {
+                    rt.anchorMin = backRt.anchorMin;
+                    rt.anchorMax = backRt.anchorMax;
+                    rt.pivot = backRt.pivot;
+                    rt.sizeDelta = new Vector2(targetW, backRt.sizeDelta.y > 0f ? backRt.sizeDelta.y : backRt.rect.height);
+                    float backWidth = backRt.rect.width > 0f ? backRt.rect.width : backRt.sizeDelta.x;
+                    float dir = backRt.anchoredPosition.x > 0f ? -1f : 1f;
+                    rt.anchoredPosition = new Vector2(backRt.anchoredPosition.x + dir * (backWidth + 8f), backRt.anchoredPosition.y);
+                }
+                else
+                {
+                    var le = cloned.GetComponent<LayoutElement>() ?? cloned.gameObject.AddComponent<LayoutElement>();
+                    le.minWidth = 84f;
+                    le.preferredWidth = targetW;
+                }
+            }
+
+            if (tracked != null) tracked.LangButton = cloned;
+            UpdateButtonVisual(cloned);
+        }
+
+        private static GameObject FindBackButtonInDocsWindow(Transform root)
+        {
+            if (root == null) return null;
+            var buttons = root.GetComponentsInChildren<Button>(true);
+            // 1. Prefer an explicit Back button by name
+            foreach (var b in buttons)
+            {
+                if (b == null || b.name == NativeButtonName) continue;
+                if (b.name.IndexOf("Back", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return b.gameObject;
+            }
+            // 2. Fallback: ColoredButton whose text or tooltip mentions "back" or "<"
+            foreach (var cb in root.GetComponentsInChildren<ColoredButton>(true))
+            {
+                if (cb == null || cb.name == NativeButtonName) continue;
+                string tip = cb.tooltipDescription ?? "";
+                if (tip.IndexOf("back", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return cb.gameObject;
+            }
+            // 3. Fallback: topmost ColoredButton in the window header
+            ColoredButton topMost = null;
+            float bestY = float.MinValue;
+            foreach (var cb in root.GetComponentsInChildren<ColoredButton>(true))
+            {
+                if (cb == null || cb.name == NativeButtonName) continue;
+                if (cb.name.IndexOf("Close", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                var rt = cb.GetComponent<RectTransform>();
+                if (rt != null && rt.position.y > bestY)
+                {
+                    bestY = rt.position.y;
+                    topMost = cb;
+                }
+            }
+            return topMost != null ? topMost.gameObject : null;
+        }
+
+        private static Transform FindChildRecursive(Transform root, string name)
+        {
+            if (root == null) return null;
+            foreach (Transform c in root)
+            {
+                if (c.name == name) return c;
+                var found = FindChildRecursive(c, name);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private static void UpdateAllButtonLabels()
+        {
+            List<TrackedDocs> snapshot;
+            lock (trackLock)
+            {
+                PruneDeadLocked();
+                snapshot = trackedWindows.ToList();
+            }
+            foreach (var t in snapshot)
+                UpdateButtonVisual(t.LangButton);
+        }
+
+        private static void UpdateButtonVisual(ColoredButton cb)
+        {
+            if (cb == null) return;
+            try
+            {
+                string label = CurrentButtonLabel();
+                cb.Text = label;
+                var tmp = cb.GetComponentInChildren<TextMeshProUGUI>(true);
+                if (tmp != null) tmp.text = label;
+                cb.tooltipDescription = "Info Window Language: " + label + "\nClick to cycle language (Shift+click for Auto) [F9]";
+            }
+            catch { }
         }
 
         /// <summary>Reloads every currently open DocsWindow immediately in the newly chosen docs language.</summary>
@@ -141,17 +352,11 @@ namespace JavaFarmer.Plugin
                     try
                     {
                         if (!string.IsNullOrEmpty(entry.LastDoc) && loadDoc != null)
-                        {
                             InvokeLoadDoc(loadDoc, entry.Component, entry.LastDoc);
-                        }
                         else if (onSettingChanged != null)
-                        {
                             onSettingChanged.Invoke(entry.Component, new object[] { "language" });
-                        }
                         else if (loadDoc != null)
-                        {
                             InvokeLoadDoc(loadDoc, entry.Component, "docs/home.md");
-                        }
                     }
                     catch (Exception ex)
                     {
@@ -176,212 +381,25 @@ namespace JavaFarmer.Plugin
             args[0] = doc;
             for (int i = 1; i < ps.Length; i++)
             {
-                // Avoid pushing duplicate entries onto the Info Window's back-button history when switching language.
-                if (ps[i].ParameterType == typeof(bool))
-                    args[i] = false;
-                else if (ps[i].HasDefaultValue)
-                    args[i] = ps[i].DefaultValue;
-                else
-                    args[i] = ps[i].ParameterType.IsValueType ? Activator.CreateInstance(ps[i].ParameterType) : null;
+                if (ps[i].ParameterType == typeof(bool)) args[i] = false;
+                else if (ps[i].HasDefaultValue) args[i] = ps[i].DefaultValue;
+                else args[i] = ps[i].ParameterType.IsValueType ? Activator.CreateInstance(ps[i].ParameterType) : null;
             }
             loadDoc.Invoke(target, args);
-        }
-
-        private void Update()
-        {
-            if (Input.GetKeyDown(ToggleKey))
-            {
-                Visible = !Visible;
-                if (Visible) userDragged = false;
-            }
-
-            if (Time.unscaledTime >= nextScanTime)
-            {
-                nextScanTime = Time.unscaledTime + 0.5f;
-                DiscoverOpenDocsWindows();
-            }
-        }
-
-        private void OnGUI()
-        {
-            Component activeDocs = GetPrimaryActiveDocsWindow();
-            bool shouldShow = Visible || activeDocs != null;
-            if (!shouldShow)
-            {
-                userDragged = false;
-                return;
-            }
-
-            EnsureStyles();
-
-            var langs = GetSupportedLanguages();
-            float desiredWidth = Mathf.Clamp(185f + langs.Count * 62f, 560f, Mathf.Max(560f, Screen.width - 16f));
-            float desiredHeight = 56f;
-            barRect.width = desiredWidth;
-            barRect.height = desiredHeight;
-
-            if (!userDragged)
-                PositionBarForDocsWindow(activeDocs);
-
-            barRect.x = Mathf.Clamp(barRect.x, 8f, Mathf.Max(8f, Screen.width - barRect.width - 8f));
-            barRect.y = Mathf.Clamp(barRect.y, 8f, Mathf.Max(8f, Screen.height - barRect.height - 8f));
-
-            string effectiveId = EffectiveLanguage(ActiveLanguage.Id);
-            string effectiveName = Languages.Get(effectiveId)?.DisplayName ?? effectiveId;
-            string modeTag = string.IsNullOrEmpty(SelectedDocsLanguageId)
-                ? "Auto: " + effectiveName
-                : effectiveName + " (Independent of " + (ActiveLanguage.Current?.DisplayName ?? ActiveLanguage.Id) + ")";
-
-            Color prevBg = GUI.backgroundColor;
-            GUI.backgroundColor = new Color(0.08f, 0.11f, 0.16f, 0.97f);
-            Rect before = barRect;
-            barRect = GUI.Window(73922, barRect, id => DrawPicker(id, langs), "Info Window Language — " + modeTag + "   [F9]");
-            if (Mathf.Abs(barRect.x - before.x) > 1f || Mathf.Abs(barRect.y - before.y) > 1f)
-                userDragged = true;
-            GUI.backgroundColor = prevBg;
-        }
-
-        private void DrawPicker(int id, IReadOnlyList<(string Id, string ShortLabel)> langs)
-        {
-            GUILayout.BeginHorizontal();
-
-            bool isAuto = string.IsNullOrEmpty(SelectedDocsLanguageId);
-            DrawLangButton("Auto", isAuto, () => SetDocsLanguage(null), 54f);
-
-            foreach (var lang in langs)
-            {
-                bool active = !isAuto && string.Equals(SelectedDocsLanguageId, lang.Id, StringComparison.OrdinalIgnoreCase);
-                DrawLangButton(lang.ShortLabel, active, () => SetDocsLanguage(lang.Id), 0f);
-            }
-
-            if (Visible)
-            {
-                GUI.backgroundColor = new Color(0.24f, 0.27f, 0.34f, 1f);
-                if (GUILayout.Button("Hide", buttonStyle, GUILayout.Width(44f), GUILayout.Height(26f)))
-                    Visible = false;
-            }
-
-            GUILayout.EndHorizontal();
-            GUI.DragWindow(new Rect(0, 0, barRect.width, 20f));
-        }
-
-        private void DrawLangButton(string label, bool active, Action onClick, float fixedWidth)
-        {
-            GUI.backgroundColor = active
-                ? new Color(0.95f, 0.50f, 0.13f, 1f)
-                : new Color(0.20f, 0.25f, 0.33f, 1f);
-
-            bool clicked = fixedWidth > 0f
-                ? GUILayout.Button(label, buttonStyle, GUILayout.Width(fixedWidth), GUILayout.Height(26f))
-                : GUILayout.Button(label, buttonStyle, GUILayout.MinWidth(46f), GUILayout.Height(26f));
-
-            if (clicked)
-                onClick();
-        }
-
-        private void PositionBarForDocsWindow(Component activeDocs)
-        {
-            float defaultX = (Screen.width - barRect.width) * 0.5f;
-            float defaultY = 12f;
-
-            if (activeDocs != null)
-            {
-                try
-                {
-                    var rt = activeDocs.GetComponent<RectTransform>();
-                    if (rt != null)
-                    {
-                        var corners = new Vector3[4];
-                        rt.GetWorldCorners(corners);
-                        Vector3 tl = corners[1];
-                        Vector3 tr = corners[2];
-
-                        // If corners are in world space rather than ScreenSpaceOverlay pixels, project via Camera.main.
-                        if (Mathf.Abs(tr.x - tl.x) < 60f && Camera.main != null)
-                        {
-                            tl = Camera.main.WorldToScreenPoint(tl);
-                            tr = Camera.main.WorldToScreenPoint(tr);
-                        }
-
-                        float span = Mathf.Abs(tr.x - tl.x);
-                        if (span >= 60f)
-                        {
-                            float centerX = (tl.x + tr.x) * 0.5f;
-                            float topY = Screen.height - Mathf.Max(tl.y, tr.y);
-                            defaultX = centerX - barRect.width * 0.5f;
-                            // Dock right above the Info Window if room exists; otherwise pin right at the top of the screen.
-                            defaultY = topY >= barRect.height + 10f ? topY - barRect.height - 4f : 10f;
-                        }
-                    }
-                }
-                catch
-                {
-                    // Fall back to top-center positioning.
-                }
-            }
-
-            barRect.x = defaultX;
-            barRect.y = defaultY;
-        }
-
-        private void EnsureStyles()
-        {
-            if (buttonStyle == null)
-            {
-                buttonStyle = new GUIStyle(GUI.skin.button)
-                {
-                    fontSize = 12,
-                    fontStyle = FontStyle.Bold,
-                    alignment = TextAnchor.MiddleCenter,
-                    padding = new RectOffset(6, 6, 3, 3)
-                };
-            }
-            if (headerLabelStyle == null)
-            {
-                headerLabelStyle = new GUIStyle(GUI.skin.label)
-                {
-                    fontSize = 11,
-                    fontStyle = FontStyle.Bold
-                };
-            }
-        }
-
-        private static Component GetPrimaryActiveDocsWindow()
-        {
-            lock (trackLock)
-            {
-                PruneDeadLocked();
-                TrackedDocs best = null;
-                foreach (var entry in trackedWindows)
-                {
-                    if (!IsWindowActive(entry.Component)) continue;
-                    if (best == null || entry.LastTouched >= best.LastTouched)
-                        best = entry;
-                }
-                return best?.Component;
-            }
         }
 
         private static bool IsWindowActive(Component c)
         {
             if (c == null) return false;
-            try
-            {
-                return c.gameObject != null && c.gameObject.activeInHierarchy;
-            }
-            catch
-            {
-                return false;
-            }
+            try { return c.gameObject != null && c.gameObject.activeInHierarchy; }
+            catch { return false; }
         }
 
         private static void PruneDeadLocked()
         {
             for (int i = trackedWindows.Count - 1; i >= 0; i--)
-            {
                 if (trackedWindows[i].Component == null)
                     trackedWindows.RemoveAt(i);
-            }
         }
 
         private static void DiscoverOpenDocsWindows()
@@ -390,15 +408,15 @@ namespace JavaFarmer.Plugin
             {
                 var docsType = ResolveDocsWindowType();
                 if (docsType == null) return;
-                var found = UnityEngine.Object.FindObjectsOfType(docsType);
+                var found = Object.FindObjectsOfType(docsType);
                 if (found == null) return;
-                lock (trackLock)
+                foreach (var obj in found)
                 {
-                    PruneDeadLocked();
-                    foreach (var obj in found)
+                    var comp = obj as Component;
+                    if (comp == null || !IsWindowActive(comp)) continue;
+                    lock (trackLock)
                     {
-                        var comp = obj as Component;
-                        if (comp == null || !IsWindowActive(comp)) continue;
+                        PruneDeadLocked();
                         if (!trackedWindows.Any(t => ReferenceEquals(t.Component, comp)))
                         {
                             trackedWindows.Add(new TrackedDocs
@@ -409,12 +427,10 @@ namespace JavaFarmer.Plugin
                             });
                         }
                     }
+                    AttachNativeButtonBesideBack(comp);
                 }
             }
-            catch
-            {
-                // Ignore in headless unit-test environments without Unity scene runtime.
-            }
+            catch { }
         }
 
         private static float SafeTime()
@@ -432,9 +448,7 @@ namespace JavaFarmer.Plugin
                 if (cachedDocsWindowType == null)
                 {
                     foreach (var t in typeof(CodeWindow).Assembly.GetTypes())
-                    {
                         if (t.Name == "DocsWindow") { cachedDocsWindowType = t; break; }
-                    }
                 }
             }
             catch { }
@@ -498,16 +512,12 @@ namespace JavaFarmer.Plugin
                 foreach (var lang in Languages.All)
                     result.Add((lang.Id, ShortDisplayLabel(lang)));
             }
-            catch
-            {
-                // Fallback list if Languages.All isn't initialized yet
-            }
+            catch { }
 
             if (!result.Any(x => x.Item1 == "python")) result.Add(("python", "Python"));
             if (!result.Any(x => x.Item1 == "java")) result.Add(("java", "Java"));
             if (!result.Any(x => x.Item1 == "r")) result.Add(("r", "R"));
             if (!result.Any(x => x.Item1 == "sql")) result.Add(("sql", "SQL"));
-
             return result;
         }
     }

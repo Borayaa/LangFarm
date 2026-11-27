@@ -455,10 +455,61 @@ namespace JavaFarmer.Plugin
             }
         }
 
+        private static readonly ConditionalWeakTable<CodeWindow, StrongBox<string>> codePrevText = new ConditionalWeakTable<CodeWindow, StrongBox<string>>();
+        private static readonly ConditionalWeakTable<CodeWindow, StrongBox<bool>> codeDeleteHooked = new ConditionalWeakTable<CodeWindow, StrongBox<bool>>();
+        [ThreadStatic] private static bool inPairEdit;
+
+        private static void AttachPairDeleteHook(CodeWindow cw)
+        {
+            if (ReferenceEquals(cw, null)) return;
+            var ci = cw.CodeInput;
+            if (ReferenceEquals(ci, null)) return;
+            var hooked = codeDeleteHooked.GetValue(cw, _ => new StrongBox<bool>(false));
+            if (hooked.Value) return;
+            hooked.Value = true;
+            string initial = ci.text ?? "";
+            codePrevText.GetValue(cw, _ => new StrongBox<string>(initial)).Value = initial;
+            ci.onValueChanged.AddListener(val => HandleNativeCodeValueChanged(cw, ci, val));
+        }
+
+        private static void HandleNativeCodeValueChanged(CodeWindow cw, TMP_InputField ci, string currText)
+        {
+            if (inPairEdit) return;
+            try
+            {
+                var prevBox = codePrevText.GetValue(cw, _ => new StrongBox<string>(currText ?? ""));
+                string prev = prevBox.Value ?? "";
+                string curr = currText ?? "";
+                prevBox.Value = curr;
+
+                if (cw.isExecuting || !Editor.EditorSettings.AutoClosePairs) return;
+                if (curr.Length == prev.Length - 1 &&
+                    EditorSupport.AutoDeletePair(prev, curr, ci.stringPosition, out string newText, out int newCaret))
+                {
+                    inPairEdit = true;
+                    try
+                    {
+                        prevBox.Value = newText;
+                        ci.text = newText;
+                        ci.stringPosition = newCaret;
+                    }
+                    finally
+                    {
+                        inPairEdit = false;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                LogOnce("HandleNativeCodeValueChanged", e);
+            }
+        }
+
         public static void OnCodeInsertedPostfix(CodeWindow __instance, string inserted)
         {
             try
             {
+                AttachPairDeleteHook(__instance);
                 if (string.IsNullOrEmpty(inserted) || inserted.Length > 2 || __instance.isExecuting) return;
                 var ci = __instance.CodeInput;
                 if (ReferenceEquals(ci, null)) return;
@@ -467,11 +518,20 @@ namespace JavaFarmer.Plugin
                 string newText; int newCaret;
 
                 // Auto-close (), {}, [], "", '' across ALL languages (including Python, Java, R, SQL)
-                if (Editor.IdeEditorProfile.AutoClosePairs && inserted.Length == 1 &&
+                if (Editor.EditorSettings.AutoClosePairs && inserted.Length == 1 &&
                     EditorSupport.AutoClosePair(text, caret, inserted, out newText, out newCaret))
                 {
-                    ci.text = newText;
-                    ci.stringPosition = newCaret;
+                    inPairEdit = true;
+                    try
+                    {
+                        codePrevText.GetValue(__instance, _ => new StrongBox<string>(newText)).Value = newText;
+                        ci.text = newText;
+                        ci.stringPosition = newCaret;
+                    }
+                    finally
+                    {
+                        inPairEdit = false;
+                    }
                     return;
                 }
 
@@ -490,8 +550,17 @@ namespace JavaFarmer.Plugin
                 }
                 else return;
                 if (!changed) return;
-                ci.text = newText;
-                ci.stringPosition = newCaret;
+                inPairEdit = true;
+                try
+                {
+                    codePrevText.GetValue(__instance, _ => new StrongBox<string>(newText)).Value = newText;
+                    ci.text = newText;
+                    ci.stringPosition = newCaret;
+                }
+                finally
+                {
+                    inPairEdit = false;
+                }
             }
             catch (Exception e)
             {
@@ -1239,12 +1308,16 @@ namespace JavaFarmer.Plugin
             if (!ReferenceEquals(t, null)) t.text = FileLanguages.DisplayName(cw.fileName);
         }
 
-        /// <summary>The title shows the file name with its extension ("main.java").</summary>
+        /// <summary>The title shows the file name with its extension ("main.java") and hooks bracket-pair backspace deletion.</summary>
         public static void OpenCodeWindowPostfix(Workspace __instance, string fileName)
         {
             try
             {
-                if (__instance?.codeWindows != null && __instance.codeWindows.TryGetValue(fileName, out var cw) && !ReferenceEquals(cw, null)) ShowTitle(cw);
+                if (__instance?.codeWindows != null && __instance.codeWindows.TryGetValue(fileName, out var cw) && !ReferenceEquals(cw, null))
+                {
+                    ShowTitle(cw);
+                    AttachPairDeleteHook(cw);
+                }
             }
             catch (Exception e) { LogOnce("OpenCodeWindowPostfix", e); }
         }
@@ -1395,6 +1468,7 @@ namespace JavaFarmer.Plugin
         {
             try
             {
+                NativeUI.NativeUiFactory.ClearSceneCaches();
                 ModsMenu.Install(__instance);
             }
             catch (Exception e)

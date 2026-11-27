@@ -186,6 +186,65 @@ namespace JavaFarmer.Plugin
             return false;
         }
 
+        /// <summary>
+        /// When the user deletes a single opening delimiter ('(', '{', '[', '"', '\'') via Backspace and the character
+        /// now immediately at the caret is the matching closing delimiter (')', '}', ']', '"', '\''), removes that
+        /// matching closer as well. Pure and unit-tested.
+        /// </summary>
+        public static bool AutoDeletePair(string prevText, string currText, int currCaret, out string newText, out int newCaret)
+        {
+            newText = currText;
+            newCaret = currCaret;
+            if (string.IsNullOrEmpty(prevText) || currText == null) return false;
+            if (currText.Length != prevText.Length - 1) return false;
+
+            int delIdx = -1;
+            if (currCaret >= 0 && currCaret <= currText.Length)
+            {
+                if (IsSingleDeletionAt(prevText, currText, currCaret))
+                    delIdx = currCaret;
+                else if (currCaret > 0 && IsSingleDeletionAt(prevText, currText, currCaret - 1))
+                    delIdx = currCaret - 1;
+            }
+            else
+            {
+                // No caret hint: find exact deleted index by comparing prevText vs currText
+                int idx = 0;
+                while (idx < currText.Length && prevText[idx] == currText[idx])
+                    idx++;
+                if (IsSingleDeletionAt(prevText, currText, idx))
+                    delIdx = idx;
+            }
+
+            if (delIdx < 0 || delIdx >= prevText.Length || delIdx >= currText.Length) return false;
+
+            char deleted = prevText[delIdx];
+            char nextChar = currText[delIdx];
+
+            bool isPair =
+                (deleted == '(' && nextChar == ')') ||
+                (deleted == '{' && nextChar == '}') ||
+                (deleted == '[' && nextChar == ']') ||
+                (deleted == '"' && nextChar == '"') ||
+                (deleted == '\'' && nextChar == '\'');
+
+            if (!isPair) return false;
+
+            newText = currText.Remove(delIdx, 1);
+            newCaret = delIdx;
+            return true;
+        }
+
+        private static bool IsSingleDeletionAt(string prevText, string currText, int idx)
+        {
+            if (idx < 0 || idx > currText.Length) return false;
+            for (int i = 0; i < idx; i++)
+                if (prevText[i] != currText[i]) return false;
+            for (int i = idx; i < currText.Length; i++)
+                if (prevText[i + 1] != currText[i]) return false;
+            return true;
+        }
+
         private static int CountCharOnCurrentLine(string text, int endExclusive, char target)
         {
             int lineStart = endExclusive > 0 ? text.LastIndexOf('\n', endExclusive - 1) + 1 : 0;

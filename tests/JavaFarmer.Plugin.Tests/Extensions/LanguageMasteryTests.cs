@@ -12,9 +12,21 @@ namespace JavaFarmer.Plugin.Tests.Extensions
     public class LanguageMasteryTests
     {
         [Fact]
-        public void FarmSqliteEngine_SupportsJoinGroupByOrderByInsertAndLiveSnapshot()
+        public void FarmSqliteEngine_SupportsAllTwelveGameTablesJoinsAndLiveSnapshot()
         {
             var engine = new FarmSqliteEngine();
+
+            // Verify all 12 game-representative tables exist in schema
+            var tableNames = engine.GetSchema().Select(t => t.Name).ToHashSet();
+            foreach (var expected in new[]
+            {
+                "world_state", "drones", "crops", "planting_costs", "grounds",
+                "polyculture_rules", "hats", "player_resources", "farm_tiles",
+                "upgrades", "polyglot_bus", "harvest_log"
+            })
+            {
+                Assert.Contains(expected, tableNames);
+            }
 
             var carrotCosts = engine.Execute("SELECT * FROM planting_costs WHERE crop_id = 'Carrot'");
             Assert.Null(carrotCosts.Error);
@@ -24,9 +36,9 @@ namespace JavaFarmer.Plugin.Tests.Extensions
 
             // JOIN + ORDER BY + LIMIT
             var joined = engine.Execute(
-                "SELECT c.id, c.current_yield, p.resource, p.amount " +
+                "SELECT c.id, c.current_yield, p.resource_name, p.cost_amount " +
                 "FROM crops c JOIN planting_costs p ON c.id = p.crop_id " +
-                "WHERE c.id = 'Carrot' ORDER BY p.resource ASC");
+                "WHERE c.id = 'Carrot' ORDER BY p.resource_name ASC");
             Assert.Null(joined.Error);
             Assert.Equal(2, joined.Rows.Count);
             Assert.Equal("Hay", joined.Rows[0][2]);
@@ -34,7 +46,7 @@ namespace JavaFarmer.Plugin.Tests.Extensions
 
             // GROUP BY + COUNT / SUM
             var grouped = engine.Execute(
-                "SELECT crop_id, COUNT(*) AS parts, SUM(amount) AS total_cost " +
+                "SELECT crop_id, COUNT(*) AS parts, SUM(cost_amount) AS total_cost " +
                 "FROM planting_costs GROUP BY crop_id ORDER BY total_cost DESC");
             Assert.Null(grouped.Error);
             Assert.NotEmpty(grouped.Rows);
@@ -46,12 +58,35 @@ namespace JavaFarmer.Plugin.Tests.Extensions
 
             engine.SyncFromSnapshot(new FarmSnapshot
             {
-                UpgradeLevels = new Dictionary<string, int> { ["grass"] = 1 },
-                Resources = new Dictionary<string, double> { ["Hay"] = 120, ["Wood"] = 95 }
+                SaveName = "TestFarm",
+                WorldSize = 6,
+                SpeedFactor = 2.25,
+                UpgradeLevels = new Dictionary<string, int> { ["grass"] = 1, ["hats"] = 1 },
+                Resources = new Dictionary<string, double> { ["Hay"] = 120, ["Wood"] = 95 },
+                Drones = new List<(int DroneId, int X, int Y, string Hat, string ActiveFile, bool IsRunning)>
+                {
+                    (0, 2, 3, "Wizard_Hat", "main.java", true)
+                }
             });
+
             var after = engine.Execute("SELECT * FROM crops WHERE id = 'Grass'");
             Assert.Single(after.Rows);
             Assert.Equal("10", after.Rows[0][4]);
+
+            var worldSave = engine.Execute("SELECT value FROM world_state WHERE metric = 'save_name'");
+            Assert.Single(worldSave.Rows);
+            Assert.Equal("TestFarm", worldSave.Rows[0][0]);
+
+            var worldSize = engine.Execute("SELECT value FROM world_state WHERE metric = 'world_size'");
+            Assert.Single(worldSize.Rows);
+            Assert.Equal("6", worldSize.Rows[0][0]);
+
+            var drones = engine.Execute("SELECT pos_x, pos_y, hat, active_file FROM drones");
+            Assert.Single(drones.Rows);
+            Assert.Equal("2", drones.Rows[0][0]);
+            Assert.Equal("3", drones.Rows[0][1]);
+            Assert.Equal("Wizard_Hat", drones.Rows[0][2]);
+            Assert.Equal("main.java", drones.Rows[0][3]);
 
             // Custom CREATE TABLE + INSERT + SELECT
             var create = engine.Execute("CREATE TABLE drone_notes (id INTEGER PRIMARY KEY, note TEXT)");
@@ -103,16 +138,26 @@ namespace JavaFarmer.Plugin.Tests.Extensions
         }
 
         [Fact]
-        public void InfoLanguagePicker_OverridesDocsLanguageIndependently()
+        public void InfoLanguagePicker_OverridesAndCyclesDocsLanguageIndependently()
         {
             InfoLanguagePicker.SetDocsLanguage(null);
             Assert.Equal("java", InfoLanguagePicker.EffectiveLanguage("java"));
+            Assert.StartsWith("Auto (", InfoLanguagePicker.CurrentButtonLabel());
 
             InfoLanguagePicker.SetDocsLanguage("sql");
             Assert.Equal("sql", InfoLanguagePicker.EffectiveLanguage("java"));
+            Assert.Equal("SQL", InfoLanguagePicker.CurrentButtonLabel());
 
             InfoLanguagePicker.SetDocsLanguage("r");
             Assert.Equal("r", InfoLanguagePicker.EffectiveLanguage("python"));
+
+            // Cycling from Auto picks first language; resetToAuto restores Auto
+            InfoLanguagePicker.CycleDocsLanguage(resetToAuto: true);
+            Assert.Null(InfoLanguagePicker.SelectedDocsLanguageId);
+            InfoLanguagePicker.CycleDocsLanguage();
+            Assert.NotNull(InfoLanguagePicker.SelectedDocsLanguageId);
+            InfoLanguagePicker.CycleDocsLanguage(resetToAuto: true);
+            Assert.Null(InfoLanguagePicker.SelectedDocsLanguageId);
 
             var prev = LanguageContext.EnterDocs(ActiveLanguage.Resolve("python"));
             try
@@ -169,8 +214,9 @@ namespace JavaFarmer.Plugin.Tests.Extensions
         }
 
         [Fact]
-        public void EditorSupport_AutoClosePair_ClosesAndSkipsBracketsAndQuotes()
+        public void EditorSupport_AutoCloseAndAutoDeletePairs_WorkForAllBracketsAndQuotes()
         {
+            // Auto-close
             Assert.True(EditorSupport.AutoClosePair("foo(", 4, "(", out var t1, out var c1));
             Assert.Equal("foo()", t1);
             Assert.Equal(4, c1);
@@ -191,42 +237,60 @@ namespace JavaFarmer.Plugin.Tests.Extensions
             Assert.True(EditorSupport.AutoClosePair("foo())", 5, ")", out var t5, out var c5));
             Assert.Equal("foo()", t5);
             Assert.Equal(5, c5);
+
+            // Auto-delete matching closer when deleting opening (, {, [, ", '
+            Assert.True(EditorSupport.AutoDeletePair("foo()", "foo)", 3, out var d1, out var dc1));
+            Assert.Equal("foo", d1);
+            Assert.Equal(3, dc1);
+
+            Assert.True(EditorSupport.AutoDeletePair("void f() {}", "void f() }", 9, out var d2, out var dc2));
+            Assert.Equal("void f() ", d2);
+            Assert.Equal(9, dc2);
+
+            Assert.True(EditorSupport.AutoDeletePair("arr[]", "arr]", 3, out var d3, out var dc3));
+            Assert.Equal("arr", d3);
+            Assert.Equal(3, dc3);
+
+            Assert.True(EditorSupport.AutoDeletePair("s = \"\"", "s = \"", 4, out var d4, out var dc4));
+            Assert.Equal("s = ", d4);
+            Assert.Equal(4, dc4);
+
+            Assert.True(EditorSupport.AutoDeletePair("c = ''", "c = '", 4, out var d5, out var dc5));
+            Assert.Equal("c = ", d5);
+            Assert.Equal(4, dc5);
+
+            // Nested pair deletion
+            Assert.True(EditorSupport.AutoDeletePair("foo(())", "foo())", 4, out var d6, out var dc6));
+            Assert.Equal("foo()", d6);
+            Assert.Equal(4, dc6);
+
+            // Must NOT delete unrelated next char when non-empty pair or normal char is deleted
+            Assert.False(EditorSupport.AutoDeletePair("foo(x)", "foox)", 3, out _, out _));
+            Assert.False(EditorSupport.AutoDeletePair("abc", "ab", 2, out _, out _));
         }
 
         [Fact]
-        public void IdeEditorProfile_SwitchesPresetsExpandsLiveTemplatesAndRunsLazyVimCommands()
+        public void EditorSettings_ProvidesVsCodeExtensionsFormattingCommentsAndSearch()
         {
-            IdeEditorProfile.Set(IdePreset.IntelliJ);
-            Assert.Equal("intellij", IdeEditorProfile.ActiveId);
-            Assert.Equal("VS Code", IdeEditorProfile.GetDescriptor(IdeEditorProfile.Cycle()).DisplayName);
-            Assert.Equal("LazyVim", IdeEditorProfile.GetDescriptor(IdeEditorProfile.Cycle()).DisplayName);
-            Assert.Equal("IntelliJ IDEA", IdeEditorProfile.GetDescriptor(IdeEditorProfile.Cycle()).DisplayName);
+            Assert.True(EditorSettings.BundledExtensions.Count >= 4);
+            Assert.Contains(EditorSettings.BundledExtensions, e => e.Id == "redhat.java");
+            Assert.Contains(EditorSettings.BundledExtensions, e => e.Id == "reditorsupport.r");
+            Assert.Contains(EditorSettings.BundledExtensions, e => e.Id == "beekeeper.sqlite");
 
-            // IntelliJ Live Templates
-            Assert.True(IdeEditorProfile.TryExpandLiveTemplate("    sout", 8, out var expanded, out _, out var key));
-            Assert.Equal("sout", key);
-            Assert.Contains("System.out.println", expanded);
+            Assert.Equal("// int x = 1;", EditorSettings.ToggleCommentLine("int x = 1;", 0, "java"));
+            Assert.Equal("int x = 1;", EditorSettings.ToggleCommentLine("// int x = 1;", 0, "java"));
+            Assert.Equal("# x <- 1", EditorSettings.ToggleCommentLine("x <- 1", 0, "r"));
+            Assert.Equal("-- SELECT 1", EditorSettings.ToggleCommentLine("SELECT 1", 0, "sql"));
 
-            // Structure Outline
-            var outline = IdeEditorProfile.ExtractStructureOutline("class Drone {\n  void harvestAll() {}\n}", "java");
-            Assert.Contains(outline, o => o.Kind == "class" && o.Name == "Drone");
-            Assert.Contains(outline, o => o.Kind == "method" && o.Name == "harvestAll()");
+            string formatted = EditorSettings.FormatCode("void main() {\nharvest();\n}", "java", "  ");
+            Assert.Equal("void main() {\n  harvest();\n}", formatted);
 
-            // LazyVim modal session
-            var vim = new IdeEditorProfile.LazyVimSession();
-            Assert.Equal(LazyVimMode.Normal, vim.Mode);
-            var r1 = vim.HandleNormalKey("<Space>", "int x = 1;", 0, "java");
-            Assert.True(r1.Handled);
-            var r2 = vim.HandleNormalKey("e", "int x = 1;", 0, "java");
-            Assert.Equal("toggle_explorer", r2.Action);
-
-            var r3 = vim.HandleNormalKey("g", "int x = 1;", 0, "java");
-            var r4 = vim.HandleNormalKey("c", "int x = 1;", 0, "java");
-            var r5 = vim.HandleNormalKey("c", "int x = 1;", 0, "java");
-            Assert.Equal("// int x = 1;", r5.NewCode);
-
-            var ex = vim.ExecuteExCommand(":run", "int x = 1;", "java");
-            Assert.Equal("run", ex.Action);
+            var matches = EditorSettings.SearchWorkspace(new Dictionary<string, string>
+            {
+                ["main.java"] = "harvest();\nFarmDB.query(\"SELECT * FROM crops\");",
+                ["plot.r"] = "sql_plot(\"Yields\", \"SELECT * FROM crops\")"
+            }, "crops");
+            Assert.Equal(2, matches.Count);
         }
     }
 }

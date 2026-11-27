@@ -45,10 +45,15 @@ namespace JavaFarmer.Plugin.Sql
 
     public sealed class FarmSnapshot
     {
+        public int WorldSize = 6;
+        public string SaveName = "Save0";
+        public double SpeedFactor = 1.0;
         public Dictionary<string, double> Resources = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, int> UpgradeLevels = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         public List<(int X, int Y, string Ground, string Crop, int GrowthPct, double Water, bool IsReady, int Petals)> Tiles =
             new List<(int, int, string, string, int, double, bool, int)>();
+        public List<(int DroneId, int X, int Y, string Hat, string ActiveFile, bool IsRunning)> Drones =
+            new List<(int, int, string, string, string, bool)>();
     }
 
     /// <summary>
@@ -264,7 +269,95 @@ namespace JavaFarmer.Plugin.Sql
                 }).ToList();
                 tables["upgrades"] = (new List<string> { "upgrade_id", "unlocked", "level" }, upgRows);
 
-                // 6. Preserve persistent cross-language tables across syncs
+                // 6. world_state table (live farm world telemetry)
+                int worldSize = Math.Max(1, snapshot.WorldSize);
+                int unlockedCount = snapshot.UpgradeLevels.Values.Count(v => v > 0);
+                bool hasPower = snapshot.Resources.TryGetValue("power", out double pwr) && pwr > 0;
+                tables["world_state"] = (
+                    new List<string> { "metric", "value", "category" },
+                    new List<List<string>>
+                    {
+                        new List<string> { "save_name", snapshot.SaveName ?? "Save0", "save" },
+                        new List<string> { "world_size", worldSize.ToString(CultureInfo.InvariantCulture), "grid" },
+                        new List<string> { "total_tiles", (worldSize * worldSize).ToString(CultureInfo.InvariantCulture), "grid" },
+                        new List<string> { "active_drones", Math.Max(1, snapshot.Drones.Count).ToString(CultureInfo.InvariantCulture), "drones" },
+                        new List<string> { "unlocked_upgrades", unlockedCount.ToString(CultureInfo.InvariantCulture), "progression" },
+                        new List<string> { "speed_factor", snapshot.SpeedFactor.ToString("0.##", CultureInfo.InvariantCulture), "performance" },
+                        new List<string> { "power_boost_active", hasPower ? "1" : "0", "performance" },
+                        new List<string> { "live_synced", IsLiveSynced ? "1" : "0", "engine" }
+                    }
+                );
+
+                // 7. drones table (live active drones & positions)
+                var droneRows = new List<List<string>>();
+                if (snapshot.Drones.Count > 0)
+                {
+                    foreach (var d in snapshot.Drones)
+                    {
+                        droneRows.Add(new List<string>
+                        {
+                            d.DroneId.ToString(CultureInfo.InvariantCulture),
+                            d.X.ToString(CultureInfo.InvariantCulture),
+                            d.Y.ToString(CultureInfo.InvariantCulture),
+                            string.IsNullOrEmpty(d.Hat) ? "Straw_Hat" : d.Hat,
+                            d.ActiveFile ?? "",
+                            d.IsRunning ? "1" : "0"
+                        });
+                    }
+                }
+                else
+                {
+                    droneRows.Add(new List<string> { "0", "0", "0", "Straw_Hat", "main", "0" });
+                }
+                tables["drones"] = (
+                    new List<string> { "drone_id", "pos_x", "pos_y", "hat", "active_file", "is_running" },
+                    droneRows
+                );
+
+                // 8. grounds table (Grassland vs Soil rules)
+                tables["grounds"] = (
+                    new List<string> { "id", "name", "is_tilled", "compatible_crops", "notes" },
+                    new List<List<string>>
+                    {
+                        new List<string> { "Grassland", "Grassland", "0", "Grass,Bush,Tree", "Default untilled ground; regrows Grass automatically" },
+                        new List<string> { "Soil", "Soil", "1", "Carrot,Pumpkin,Sunflower,Cactus,Bush,Tree", "Created via till(); required for seeded crops" }
+                    }
+                );
+
+                // 9. polyculture_rules table (companion crop bonuses)
+                tables["polyculture_rules"] = (
+                    new List<string> { "crop_id", "possible_companions", "bonus_multiplier", "unlock_required" },
+                    new List<List<string>>
+                    {
+                        new List<string> { "Grass", "Bush,Tree,Carrot", "5", "polyculture" },
+                        new List<string> { "Bush", "Grass,Tree,Carrot", "5", "polyculture" },
+                        new List<string> { "Tree", "Grass,Bush,Carrot", "5", "polyculture" },
+                        new List<string> { "Carrot", "Grass,Bush,Tree", "5", "polyculture" }
+                    }
+                );
+
+                // 10. hats table (in-game cosmetic & special hats)
+                tables["hats"] = (
+                    new List<string> { "id", "name", "is_special", "unlock_source" },
+                    new List<List<string>>
+                    {
+                        new List<string> { "Straw_Hat", "Straw Hat", "0", "start" },
+                        new List<string> { "Gray_Hat", "Gray Hat", "0", "hats" },
+                        new List<string> { "Green_Hat", "Green Hat", "0", "hats" },
+                        new List<string> { "Purple_Hat", "Purple Hat", "0", "hats" },
+                        new List<string> { "Brown_Hat", "Brown Hat", "0", "hats" },
+                        new List<string> { "Tree_Hat", "Tree Hat", "0", "trees" },
+                        new List<string> { "Carrot_Hat", "Carrot Hat", "0", "carrots" },
+                        new List<string> { "Pumpkin_Hat", "Pumpkin Hat", "0", "pumpkins" },
+                        new List<string> { "Sunflower_Hat", "Sunflower Hat", "0", "sunflowers" },
+                        new List<string> { "Cactus_Hat", "Cactus Hat", "0", "cactus" },
+                        new List<string> { "Dinosaur_Hat", "Dinosaur Hat", "1", "dinosaurs" },
+                        new List<string> { "Top_Hat", "Top Hat", "1", "top_hat" },
+                        new List<string> { "Gold_Hat", "Gold Hat", "1", "mazes" }
+                    }
+                );
+
+                // 11. Preserve persistent cross-language tables across syncs
                 if (!tables.ContainsKey("polyglot_bus"))
                 {
                     tables["polyglot_bus"] = (
@@ -368,8 +461,10 @@ namespace JavaFarmer.Plugin.Sql
                     string fk = col == "crop_id" ? "crops.id"
                         : col == "resource_name" && kv.Key != "player_resources" ? "player_resources.resource_name"
                         : null;
-                    string colType = col == "id" || col == "tile_id" || col == "x" || col == "y" ||
-                        col.Contains("yield") || col == "amount" || col == "cost_amount" || col == "level" || col == "unlocked"
+                    string colType = col == "id" || col == "tile_id" || col == "drone_id" || col == "x" || col == "y" ||
+                        col == "pos_x" || col == "pos_y" || col == "is_running" || col == "is_tilled" || col == "is_special" ||
+                        col == "bonus_multiplier" || col.Contains("yield") || col == "amount" || col == "cost_amount" ||
+                        col == "level" || col == "unlocked"
                         ? "INTEGER"
                         : (col == "growth_seconds" || col == "water_level" ? "REAL" : "TEXT");
                     meta.Columns.Add((col, colType, i == 0, fk));
