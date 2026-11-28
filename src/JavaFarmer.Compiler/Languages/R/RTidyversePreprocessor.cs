@@ -18,9 +18,11 @@ namespace JavaFarmer.Compiler
             @"\b(?:tibble|as_tibble|filter|mutate|arrange|summarise|summarize|select|group_by|ungroup|pull|slice_head|slice_tail|count|distinct|desc|glimpse|ggplot|aes|geom_col|geom_bar|geom_line|geom_point|geom_histogram|labs|theme_minimal|theme_bw|str_detect|str_to_lower|str_to_upper|str_replace|map_dbl|map_chr)\s*\(",
             RegexOptions.Compiled);
 
-        private static readonly Regex GgplotChainRegex = new Regex(
-            @"ggplot\s*\(([^;}\n]+?)\)\s*(?:\+\s*(?:geom_(?:col|bar|line|point|histogram)|labs|theme_minimal|theme_bw|theme_classic|xlab|ylab|ggtitle|coord_flip)\s*\([^)]*\)\s*)+",
-            RegexOptions.Compiled | RegexOptions.Singleline);
+        private static readonly HashSet<string> GgplotChainFuncs = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "geom_col", "geom_bar", "geom_line", "geom_point", "geom_histogram",
+            "labs", "theme_minimal", "theme_bw", "theme_classic", "xlab", "ylab", "ggtitle", "coord_flip"
+        };
 
         public static string Transform(string source)
         {
@@ -52,29 +54,150 @@ namespace JavaFarmer.Compiler
             return s;
         }
 
+        private static bool IsEscaped(string s, int index)
+        {
+            int backslashes = 0;
+            for (int k = index - 1; k >= 0 && s[k] == '\\'; k--) backslashes++;
+            return (backslashes % 2) == 1;
+        }
+
+        private static int FindMatchingParen(string s, int openIdx)
+        {
+            int depth = 0;
+            bool inStr = false;
+            char q = '\0';
+            for (int i = openIdx; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (inStr)
+                {
+                    if (c == q && !IsEscaped(s, i)) inStr = false;
+                    continue;
+                }
+                if (c == '"' || c == '\'') { inStr = true; q = c; continue; }
+                if (c == '#')
+                {
+                    while (i < s.Length && s[i] != '\n') i++;
+                    continue;
+                }
+                if (c == '(') depth++;
+                else if (c == ')')
+                {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+            }
+            return -1;
+        }
+
         private static string RewriteGgplotChains(string code)
         {
-            return GgplotChainRegex.Replace(code, match =>
+            var sb = new StringBuilder(code.Length);
+            int pos = 0;
+            bool inStr = false;
+            char q = '\0';
+
+            while (pos < code.Length)
             {
-                string full = match.Value;
-                string geom = "col";
-                if (full.IndexOf("geom_line", StringComparison.Ordinal) >= 0) geom = "line";
-                else if (full.IndexOf("geom_point", StringComparison.Ordinal) >= 0) geom = "point";
-                else if (full.IndexOf("geom_histogram", StringComparison.Ordinal) >= 0) geom = "hist";
-                else if (full.IndexOf("geom_bar", StringComparison.Ordinal) >= 0) geom = "bar";
+                char c = code[pos];
+                if (inStr)
+                {
+                    sb.Append(c);
+                    if (c == q && !IsEscaped(code, pos)) inStr = false;
+                    pos++;
+                    continue;
+                }
+                if (c == '"' || c == '\'')
+                {
+                    inStr = true;
+                    q = c;
+                    sb.Append(c);
+                    pos++;
+                    continue;
+                }
+                if (c == '#')
+                {
+                    int nl = code.IndexOf('\n', pos);
+                    if (nl < 0)
+                    {
+                        sb.Append(code, pos, code.Length - pos);
+                        break;
+                    }
+                    sb.Append(code, pos, nl - pos + 1);
+                    pos = nl + 1;
+                    continue;
+                }
 
-                string title = "Farm ggplot2";
-                var titleMatch = Regex.Match(full, @"(?:title\s*=\s*|ggtitle\s*\(\s*)[""']([^""']+)[""']");
-                if (titleMatch.Success) title = titleMatch.Groups[1].Value.Replace("\"", "\\\"");
+                // Match `ggplot(...)` followed by one or more `+ geom_*(...)` / `+ labs(...)` layers with balanced parens
+                if (c == 'g' && pos + 6 <= code.Length &&
+                    string.Compare(code, pos, "ggplot", 0, 6, StringComparison.Ordinal) == 0 &&
+                    (pos == 0 || !IsIdentChar(code[pos - 1])))
+                {
+                    int cur = pos + 6;
+                    while (cur < code.Length && char.IsWhiteSpace(code[cur])) cur++;
+                    if (cur < code.Length && code[cur] == '(')
+                    {
+                        int closeGg = FindMatchingParen(code, cur);
+                        if (closeGg > cur)
+                        {
+                            string innerArgs = code.Substring(cur + 1, closeGg - cur - 1).Trim();
+                            int chainEnd = closeGg + 1;
+                            int layerCount = 0;
 
-                string innerArgs = match.Groups[1].Value.Trim();
-                // Extract data argument (first arg before comma outside parens)
-                string dataArg = ExtractFirstArg(innerArgs);
-                if (string.IsNullOrEmpty(dataArg)) dataArg = "list()";
+                            while (true)
+                            {
+                                int look = chainEnd;
+                                while (look < code.Length && char.IsWhiteSpace(code[look])) look++;
+                                if (look >= code.Length || code[look] != '+') break;
+                                look++;
+                                while (look < code.Length && char.IsWhiteSpace(code[look])) look++;
 
-                return "__jf_ggplot_eval(" + dataArg + ", \"" + geom + "\", \"" + title + "\")";
-            });
+                                int fnStart = look;
+                                while (look < code.Length && IsIdentChar(code[look])) look++;
+                                string fnName = code.Substring(fnStart, look - fnStart);
+                                if (!GgplotChainFuncs.Contains(fnName)) break;
+
+                                while (look < code.Length && char.IsWhiteSpace(code[look])) look++;
+                                if (look >= code.Length || code[look] != '(') break;
+                                int layerClose = FindMatchingParen(code, look);
+                                if (layerClose < 0) break;
+
+                                chainEnd = layerClose + 1;
+                                layerCount++;
+                            }
+
+                            if (layerCount > 0)
+                            {
+                                string full = code.Substring(pos, chainEnd - pos);
+                                string geom = "col";
+                                if (full.IndexOf("geom_line", StringComparison.Ordinal) >= 0) geom = "line";
+                                else if (full.IndexOf("geom_point", StringComparison.Ordinal) >= 0) geom = "point";
+                                else if (full.IndexOf("geom_histogram", StringComparison.Ordinal) >= 0) geom = "hist";
+                                else if (full.IndexOf("geom_bar", StringComparison.Ordinal) >= 0) geom = "bar";
+
+                                string title = "Farm ggplot2";
+                                var titleMatch = Regex.Match(full, @"(?:title\s*=\s*|ggtitle\s*\(\s*)[""']([^""']+)[""']");
+                                if (titleMatch.Success) title = titleMatch.Groups[1].Value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+
+                                string dataArg = ExtractFirstArg(innerArgs);
+                                if (string.IsNullOrEmpty(dataArg)) dataArg = "list()";
+
+                                sb.Append("__jf_ggplot_eval(").Append(dataArg).Append(", \"").Append(geom).Append("\", \"").Append(title).Append("\")");
+                                pos = chainEnd;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                sb.Append(c);
+                pos++;
+            }
+
+            return sb.ToString();
         }
+
+        private static bool IsIdentChar(char c) => char.IsLetterOrDigit(c) || c == '_' || c == '.';
 
         private static string ExtractFirstArg(string args)
         {
@@ -86,15 +209,46 @@ namespace JavaFarmer.Compiler
                 char c = args[i];
                 if (inStr)
                 {
-                    if (c == q && (i == 0 || args[i - 1] != '\\')) inStr = false;
+                    if (c == q && !IsEscaped(args, i)) inStr = false;
                     continue;
                 }
                 if (c == '"' || c == '\'') { inStr = true; q = c; continue; }
                 if (c == '(' || c == '[' || c == '{') depth++;
-                else if (c == ')' || c == ']' || c == '}') depth--;
+                else if (c == ')' || c == ']' || c == '}') depth = Math.Max(0, depth - 1);
                 else if (c == ',' && depth == 0) return args.Substring(0, i).Trim();
             }
             return args.Trim();
+        }
+
+        /// <summary>
+        /// Joins lines whose non-comment code ends with `|>` or `%>%` onto the same logical line
+        /// without touching `#` comments or string literals.
+        /// </summary>
+        private static List<string> JoinMultilinePipes(string code)
+        {
+            var rawLines = code.Replace("\r\n", "\n").Split('\n');
+            var logical = new List<string>(rawLines.Length);
+            int i = 0;
+            while (i < rawLines.Length)
+            {
+                string cur = rawLines[i];
+                while (i + 1 < rawLines.Length)
+                {
+                    int commentIdx = FindCommentStart(cur);
+                    string codePart = (commentIdx >= 0 ? cur.Substring(0, commentIdx) : cur).TrimEnd();
+                    if (codePart.EndsWith("|>", StringComparison.Ordinal) || codePart.EndsWith("%>%", StringComparison.Ordinal))
+                    {
+                        cur = codePart + " " + rawLines[++i].TrimStart();
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                logical.Add(cur);
+                i++;
+            }
+            return logical;
         }
 
         /// <summary>
@@ -103,12 +257,10 @@ namespace JavaFarmer.Compiler
         /// </summary>
         private static string DesugarPipes(string code)
         {
-            // Join lines ending with |> or %>% onto the same logical expression
-            string normalized = Regex.Replace(code, @"(\|>|%>%)[ \t]*\r?\n[ \t]*", " $1 ");
-            var lines = normalized.Replace("\r\n", "\n").Split('\n');
-            var sb = new StringBuilder(normalized.Length + 64);
+            var lines = JoinMultilinePipes(code);
+            var sb = new StringBuilder(code.Length + 64);
 
-            for (int i = 0; i < lines.Length; i++)
+            for (int i = 0; i < lines.Count; i++)
             {
                 string line = lines[i];
                 if (line.IndexOf("|>", StringComparison.Ordinal) >= 0 || line.IndexOf("%>%", StringComparison.Ordinal) >= 0)
@@ -116,7 +268,7 @@ namespace JavaFarmer.Compiler
                 else
                     sb.Append(line);
 
-                if (i < lines.Length - 1) sb.Append('\n');
+                if (i < lines.Count - 1) sb.Append('\n');
             }
             return sb.ToString();
         }
@@ -161,7 +313,7 @@ namespace JavaFarmer.Compiler
             if (string.IsNullOrEmpty(rhs)) return lhs;
 
             int openIdx = rhs.IndexOf('(');
-            int closeIdx = rhs.LastIndexOf(')');
+            int closeIdx = openIdx > 0 ? FindMatchingParen(rhs, openIdx) : -1;
             if (openIdx > 0 && closeIdx > openIdx)
             {
                 string fnName = rhs.Substring(0, openIdx).Trim();
@@ -171,10 +323,11 @@ namespace JavaFarmer.Compiler
                 if (string.IsNullOrEmpty(rawArgs))
                     return fnName + "(" + lhs + ")" + trailing;
 
-                // Replace explicit placeholder `_` or `.` if present as standalone token
-                if (Regex.IsMatch(rawArgs, @"(?<![A-Za-z0-9_.])(?:_|\.)(?![A-Za-z0-9_.])"))
+                // Replace explicit placeholder `_` or `.` using MatchEvaluator so `$` in lhs (e.g. df$petals) is preserved literally
+                const string placeholderPattern = @"(?<![A-Za-z0-9_.])(?:_|\.)(?![A-Za-z0-9_.])";
+                if (Regex.IsMatch(rawArgs, placeholderPattern))
                 {
-                    string replaced = Regex.Replace(rawArgs, @"(?<![A-Za-z0-9_.])(?:_|\.)(?![A-Za-z0-9_.])", lhs);
+                    string replaced = Regex.Replace(rawArgs, placeholderPattern, _ => lhs);
                     return fnName + "(" + replaced + ")" + trailing;
                 }
 
@@ -194,7 +347,7 @@ namespace JavaFarmer.Compiler
                 char c = line[i];
                 if (inStr)
                 {
-                    if (c == q && (i == 0 || line[i - 1] != '\\')) inStr = false;
+                    if (c == q && !IsEscaped(line, i)) inStr = false;
                     continue;
                 }
                 if (c == '"' || c == '\'') { inStr = true; q = c; continue; }
@@ -213,12 +366,12 @@ namespace JavaFarmer.Compiler
                 char c = s[i];
                 if (inStr)
                 {
-                    if (c == q && (i == 0 || s[i - 1] != '\\')) inStr = false;
+                    if (c == q && !IsEscaped(s, i)) inStr = false;
                     continue;
                 }
                 if (c == '"' || c == '\'') { inStr = true; q = c; continue; }
                 if (c == '(' || c == '[' || c == '{') depth++;
-                else if (c == ')' || c == ']' || c == '}') depth--;
+                else if (c == ')' || c == ']' || c == '}') depth = Math.Max(0, depth - 1);
                 else if (depth == 0)
                 {
                     if (c == '<' && i + 2 < s.Length && s[i + 1] == '<' && s[i + 2] == '-') return i + 3;
@@ -244,12 +397,12 @@ namespace JavaFarmer.Compiler
                 char c = s[i];
                 if (inStr)
                 {
-                    if (c == q && (i == 0 || s[i - 1] != '\\')) inStr = false;
+                    if (c == q && !IsEscaped(s, i)) inStr = false;
                     continue;
                 }
                 if (c == '"' || c == '\'') { inStr = true; q = c; continue; }
                 if (c == '(' || c == '[' || c == '{') depth++;
-                else if (c == ')' || c == ']' || c == '}') depth--;
+                else if (c == ')' || c == ']' || c == '}') depth = Math.Max(0, depth - 1);
                 else if (depth == 0)
                 {
                     if (c == '|' && i + 1 < s.Length && s[i + 1] == '>')

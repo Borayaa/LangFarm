@@ -121,6 +121,9 @@ try {
         Copy-Item -Path (Join-Path $Root "content") -Destination (Join-Path $PluginStage "content") -Recurse -Force
     }
     Copy-Item -Path (Join-Path $Root "scripts\setup-studios.ps1") -Destination (Join-Path $PluginStage "setup-studios.ps1") -Force
+    if (Test-Path (Join-Path $Root "scripts\prewarm-studios-ram.ps1")) {
+        Copy-Item -Path (Join-Path $Root "scripts\prewarm-studios-ram.ps1") -Destination (Join-Path $PluginStage "prewarm-studios-ram.ps1") -Force
+    }
     Write-Host "    Copying portable studios/ (VS Code + 13 ext, RStudio, R + tidyverse, Beekeeper) into single-exe stage..."
     Copy-Item -Path $StudiosDir -Destination (Join-Path $PluginStage "studios") -Recurse -Force
 

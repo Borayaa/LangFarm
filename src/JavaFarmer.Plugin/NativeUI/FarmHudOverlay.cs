@@ -23,7 +23,9 @@ namespace JavaFarmer.Plugin.NativeUI
         private static readonly FieldInfo fMainSimSim = AccessTools.Field(typeof(MainSim), "sim");
 
         private readonly List<GameObject> highlightMarkers = new List<GameObject>();
+        private readonly List<Material> highlightMaterials = new List<Material>();
         private DateTime lastHighlightsMtime = DateTime.MinValue;
+        private bool hadHighlightsFile;
         private string lastBusHighlightValue = "";
 
         private GameObject plotCard;
@@ -39,6 +41,7 @@ namespace JavaFarmer.Plugin.NativeUI
         {
             ClearHighlights();
             lastHighlightsMtime = DateTime.MinValue;
+            hadHighlightsFile = false;
             lastBusHighlightValue = "";
             lastPlotMtime = DateTime.MinValue;
             if (plotCard != null) plotCard.SetActive(false);
@@ -75,15 +78,23 @@ namespace JavaFarmer.Plugin.NativeUI
                 string dir = StudioBridgeService.GetBridgeDir();
                 string jsonPath = Path.Combine(dir, "tile_highlights.json");
 
+                bool fileExists = File.Exists(jsonPath);
                 bool fileChanged = false;
-                if (File.Exists(jsonPath))
+                if (fileExists)
                 {
                     DateTime mtime = File.GetLastWriteTimeUtc(jsonPath);
-                    if (mtime > lastHighlightsMtime)
+                    if (!hadHighlightsFile || mtime > lastHighlightsMtime)
                     {
                         lastHighlightsMtime = mtime;
+                        hadHighlightsFile = true;
                         fileChanged = true;
                     }
+                }
+                else if (hadHighlightsFile)
+                {
+                    hadHighlightsFile = false;
+                    lastHighlightsMtime = DateTime.MinValue;
+                    fileChanged = true;
                 }
 
                 string busVal = FarmSqliteEngine.Instance.FetchPolyglot("tile_highlight", "tiles");
@@ -170,6 +181,7 @@ namespace JavaFarmer.Plugin.NativeUI
                         c.a = 0.45f;
                         mat.color = c;
                         renderer.sharedMaterial = mat;
+                        highlightMaterials.Add(mat);
                     }
                     highlightMarkers.Add(quad);
                 }
@@ -182,6 +194,10 @@ namespace JavaFarmer.Plugin.NativeUI
             for (int i = 0; i < highlightMarkers.Count; i++)
                 if (highlightMarkers[i] != null) Object.Destroy(highlightMarkers[i]);
             highlightMarkers.Clear();
+
+            for (int i = 0; i < highlightMaterials.Count; i++)
+                if (highlightMaterials[i] != null) Object.Destroy(highlightMaterials[i]);
+            highlightMaterials.Clear();
         }
 
         private static Color ParseHighlightColor(string hexOrName)

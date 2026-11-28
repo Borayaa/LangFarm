@@ -32,6 +32,7 @@ namespace JavaFarmer.Plugin
         private static GameObject titlePage;
         private static GameObject panel;
         private static ColoredButton applyButton;
+        private static ColoredButton versionButton;
         private static ColoredButton languageButton;
         private static ColoredButton autoCloseButton;
         private static ColoredButton autoFormatButton;
@@ -56,6 +57,7 @@ namespace JavaFarmer.Plugin
             menu = m;
             panel = null;
             applyButton = null;
+            versionButton = null;
             languageButton = null;
             autoCloseButton = null;
             autoFormatButton = null;
@@ -124,7 +126,7 @@ namespace JavaFarmer.Plugin
             if (cb != null)
             {
                 cb.Text = ButtonLabel;
-                cb.tooltipDescription = "Programming language and content extensions (JavaFarmer).";
+                cb.tooltipDescription = "JavaFarmer " + JavaFarmerPlugin.FullVersionLabel + " — Programming languages, embedded studios & extensions.";
             }
 
             // reflow: Mods goes right below Options, the column stays centred where it was
@@ -186,7 +188,7 @@ namespace JavaFarmer.Plugin
 
             var header = Object.Instantiate(tabPrefab, tabs);
             header.name = "ModsTab";
-            header.Text = "mods";
+            header.Text = "mods v" + JavaFarmerPlugin.Version;
             header.State = ColoredButton.ButtonState.disabled;
             applyButton = Object.Instantiate(tabPrefab, tabs);
             applyButton.name = "ApplyButton";
@@ -196,6 +198,13 @@ namespace JavaFarmer.Plugin
 
             var rowPrefab = ResourceManager.GetAllOptions().OfType<CycleOptionSO>().Select(o => o.optionUI).FirstOrDefault(u => u != null);
             if (rowPrefab == null) throw new InvalidOperationException("no cycle option row prefab");
+
+            string builtSuffix = string.IsNullOrEmpty(JavaFarmerPlugin.InstalledDllTimestamp)
+                ? ""
+                : " · DLL built " + JavaFarmerPlugin.InstalledDllTimestamp;
+            versionButton = AddRow(rowPrefab, container, "mod version",
+                "Installed JavaFarmer build: " + JavaFarmerPlugin.FullVersionLabel + builtSuffix + "\nIncludes studio logo buttons, instant 0ms pre-warming, OS RAM pre-loader, and borderless studio embedding.",
+                JavaFarmerPlugin.FullVersionLabel + builtSuffix + " (logo buttons + instant RAM pre-warm)", Refresh);
 
             languageButton = AddRow(rowPrefab, container, "default language",
                 "Language of new files and of the docs, tooltips and unlock boxes. Every file has its own language, chosen by its extension: " +
@@ -370,6 +379,14 @@ namespace JavaFarmer.Plugin
 
         private static void Refresh()
         {
+            if (versionButton != null)
+            {
+                var rep = NativeUI.StudioMemoryPreloader.LastReport;
+                string ramTag = rep != null && rep.BytesLoaded > 0
+                    ? " · " + Math.Round(rep.BytesLoaded / (1024.0 * 1024.0)) + "MB RAM"
+                    : "";
+                versionButton.Text = "v" + JavaFarmerPlugin.Version + ramTag;
+            }
             if (languageButton != null) languageButton.Text = NameOf(pendingLanguage) + (pendingLanguage != ActiveLanguage.Id ? " *" : "");
             if (autoCloseButton != null) autoCloseButton.Text = Editor.EditorSettings.AutoClosePairs ? "Enabled" : "Disabled";
             if (autoFormatButton != null) autoFormatButton.Text = Editor.EditorSettings.AutoFormatOnSave ? "Enabled" : "Disabled";

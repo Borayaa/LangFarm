@@ -913,7 +913,11 @@ namespace JavaFarmer.Plugin.Sql
             result.Rows.Add(new List<string> { deleted.ToString(CultureInfo.InvariantCulture) });
         }
 
-        private void ExecuteSelectLocked(string sql, SqlResultSet result, Dictionary<string, (List<string> Columns, List<List<string>> Rows)> cteScope = null)
+        private void ExecuteSelectLocked(
+            string sql,
+            SqlResultSet result,
+            Dictionary<string, (List<string> Columns, List<List<string>> Rows)> cteScope = null,
+            HashSet<string> resolvingViews = null)
         {
             var localScope = cteScope != null
                 ? new Dictionary<string, (List<string> Columns, List<List<string>> Rows)>(cteScope, StringComparer.OrdinalIgnoreCase)
@@ -922,7 +926,7 @@ namespace JavaFarmer.Plugin.Sql
             string working = sql.Trim();
             if (working.StartsWith("WITH", StringComparison.OrdinalIgnoreCase))
             {
-                if (!MaterializeCtesLocked(working, localScope, out working, out string cteErr))
+                if (!MaterializeCtesLocked(working, localScope, resolvingViews, out working, out string cteErr))
                 {
                     result.Error = cteErr;
                     return;
@@ -950,7 +954,7 @@ namespace JavaFarmer.Plugin.Sql
             if (selectMatch.Groups[4].Success && IsSqlClauseKeyword(selectMatch.Groups[4].Value))
                 rest = selectMatch.Groups[4].Value + rest;
 
-            if (!TryResolveTableOrViewLocked(baseTableName, localScope, out var baseTbl, out string baseErr))
+            if (!TryResolveTableOrViewLocked(baseTableName, localScope, resolvingViews, out var baseTbl, out string baseErr))
             {
                 result.Error = baseErr ?? ("Table '" + baseTableName + "' not found. Run /tables to list live farm SQLite tables.");
                 return;
@@ -977,7 +981,7 @@ namespace JavaFarmer.Plugin.Sql
                 string rightKey = jm.Groups[5].Value.Trim();
                 rest = rest.Substring(jm.Length);
 
-                if (!TryResolveTableOrViewLocked(joinTable, localScope, out var jt, out string joinErr))
+                if (!TryResolveTableOrViewLocked(joinTable, localScope, resolvingViews, out var jt, out string joinErr))
                 {
                     result.Error = joinErr ?? ("Joined table '" + joinTable + "' not found.");
                     return;
@@ -1038,10 +1042,14 @@ namespace JavaFarmer.Plugin.Sql
             List<Dictionary<string, string>> projectedRows;
             if ((!string.IsNullOrEmpty(groupByClause) || hasAggregates) && !hasWindows)
             {
-                string groupCol = string.IsNullOrEmpty(groupByClause) ? null : groupByClause.Split(',')[0].Trim();
-                var groups = groupCol == null
+                var groupCols = string.IsNullOrEmpty(groupByClause)
+                    ? Array.Empty<string>()
+                    : SplitTopLevel(groupByClause, ',').Select(c => c.Trim()).Where(c => c.Length > 0).ToArray();
+                var groups = groupCols.Length == 0
                     ? new List<IGrouping<string, Dictionary<string, string>>> { rows.GroupBy(_ => "__all__").FirstOrDefault() }.Where(g => g != null).ToList()
-                    : rows.GroupBy(r => ResolveValue(r, groupCol) ?? "", StringComparer.OrdinalIgnoreCase).ToList();
+                    : rows.GroupBy(
+                        r => string.Join("\u001F", groupCols.Select(gc => ResolveValue(r, gc) ?? "")),
+                        StringComparer.OrdinalIgnoreCase).ToList();
 
                 projectedRows = new List<Dictionary<string, string>>();
                 foreach (var g in groups)
@@ -1118,6 +1126,7 @@ namespace JavaFarmer.Plugin.Sql
         private bool TryResolveTableOrViewLocked(
             string name,
             Dictionary<string, (List<string> Columns, List<List<string>> Rows)> localScope,
+            HashSet<string> resolvingViews,
             out (List<string> Columns, List<List<string>> Rows) tbl,
             out string error)
         {
@@ -1126,11 +1135,20 @@ namespace JavaFarmer.Plugin.Sql
             if (tables.TryGetValue(name, out tbl)) return true;
             if (customViews.TryGetValue(name, out string viewDdl))
             {
+                var visited = resolvingViews != null
+                    ? new HashSet<string>(resolvingViews, StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (!visited.Add(name))
+                {
+                    error = "Circular view reference detected for view '" + name + "'.";
+                    tbl = default;
+                    return false;
+                }
                 var m = Regex.Match(viewDdl, @"\bAS\s+(.+)$", RegexOptions.IgnoreCase | RegexOptions.Singleline);
                 if (m.Success)
                 {
                     var subRes = new SqlResultSet { Sql = m.Groups[1].Value.Trim() };
-                    ExecuteSelectLocked(subRes.Sql, subRes, localScope);
+                    ExecuteSelectLocked(subRes.Sql, subRes, localScope, visited);
                     if (!string.IsNullOrEmpty(subRes.Error))
                     {
                         error = "View '" + name + "' failed: " + subRes.Error;
@@ -1149,6 +1167,7 @@ namespace JavaFarmer.Plugin.Sql
         private bool MaterializeCtesLocked(
             string sql,
             Dictionary<string, (List<string> Columns, List<List<string>> Rows)> scope,
+            HashSet<string> resolvingViews,
             out string mainSelect,
             out string error)
         {
@@ -1181,7 +1200,7 @@ namespace JavaFarmer.Plugin.Sql
 
                 string cteBody = sql.Substring(openParen + 1, closeParen - openParen - 1).Trim();
                 var cteRes = new SqlResultSet { Sql = cteBody };
-                ExecuteSelectLocked(cteBody, cteRes, scope);
+                ExecuteSelectLocked(cteBody, cteRes, scope, resolvingViews);
                 if (!string.IsNullOrEmpty(cteRes.Error))
                 {
                     error = "CTE '" + cteName + "' error: " + cteRes.Error;
@@ -1286,7 +1305,10 @@ namespace JavaFarmer.Plugin.Sql
                     for (int i = 0; i < list.Count; i++)
                     {
                         string curVal = !string.IsNullOrEmpty(orderCol) ? (ResolveValue(list[i].Row, orderCol) ?? "") : "";
-                        if (i > 0 && !string.Equals(curVal, prevVal, StringComparison.OrdinalIgnoreCase))
+                        bool tied = i > 0 && ((TryNum(curVal, out double cn) && TryNum(prevVal, out double pn))
+                            ? Math.Abs(cn - pn) < 1e-9
+                            : string.Equals(curVal, prevVal, StringComparison.OrdinalIgnoreCase));
+                        if (i > 0 && !tied)
                         {
                             rank = i + 1;
                             dense++;
@@ -1422,10 +1444,17 @@ namespace JavaFarmer.Plugin.Sql
             return Math.Round(res, 4).ToString(CultureInfo.InvariantCulture);
         }
 
+        private static string UnwrapOuterParens(string s)
+        {
+            string e = (s ?? "").Trim();
+            while (e.Length >= 2 && e[0] == '(' && FindMatchingParen(e, 0) == e.Length - 1)
+                e = e.Substring(1, e.Length - 2).Trim();
+            return e;
+        }
+
         private static string EvaluateExpression(string expr, Dictionary<string, string> row)
         {
-            string e = (expr ?? "").Trim();
-            while (e.StartsWith("(") && e.EndsWith(")")) e = e.Substring(1, e.Length - 2).Trim();
+            string e = UnwrapOuterParens(expr);
 
             // Simple binary arithmetic e.g. r.amount / p.cost_amount or current_yield * 2
             var mathMatch = Regex.Match(e, @"^([A-Za-z0-9_.']+)\s*([+\-*/])\s*([A-Za-z0-9_.']+)$");
@@ -1438,7 +1467,7 @@ namespace JavaFarmer.Plugin.Sql
                     double v = mathMatch.Groups[2].Value == "+" ? ln + rn
                         : mathMatch.Groups[2].Value == "-" ? ln - rn
                         : mathMatch.Groups[2].Value == "*" ? ln * rn
-                        : (Math.Abs(rn) < 1e-9 ? 0 : Math.Floor(ln / rn));
+                        : (Math.Abs(rn) < 1e-9 ? 0 : ln / rn);
                     return Math.Round(v, 4).ToString(CultureInfo.InvariantCulture);
                 }
             }
@@ -1467,9 +1496,30 @@ namespace JavaFarmer.Plugin.Sql
 
         private static bool EvaluateSinglePredicate(string cond, Dictionary<string, string> row)
         {
-            while (cond.StartsWith("(") && cond.EndsWith(")")) cond = cond.Substring(1, cond.Length - 2).Trim();
+            cond = UnwrapOuterParens(cond);
+            if (string.IsNullOrWhiteSpace(cond)) return false;
+
+            var nullMatch = Regex.Match(cond, @"^([A-Za-z_][\w.]*)\s+IS\s+(NOT\s+)?NULL$", RegexOptions.IgnoreCase);
+            if (nullMatch.Success)
+            {
+                string val = ResolveValue(row, nullMatch.Groups[1].Value);
+                bool isNull = string.IsNullOrEmpty(val);
+                return nullMatch.Groups[2].Success ? !isNull : isNull;
+            }
+
+            var inMatch = Regex.Match(cond, @"^([A-Za-z_][\w.]*)\s+(NOT\s+)?IN\s*\((.+)\)$", RegexOptions.IgnoreCase);
+            if (inMatch.Success)
+            {
+                string left = ResolveValue(row, inMatch.Groups[1].Value) ?? "";
+                var candidates = SplitTopLevel(inMatch.Groups[3].Value, ',').Select(Unquote).ToList();
+                bool found = candidates.Any(c => (TryNum(left, out double ln) && TryNum(c, out double cn))
+                    ? Math.Abs(ln - cn) < 1e-9
+                    : string.Equals(left, c, StringComparison.OrdinalIgnoreCase));
+                return inMatch.Groups[2].Success ? !found : found;
+            }
+
             var m = Regex.Match(cond, @"^([A-Za-z_][\w.]*)\s*(>=|<=|!=|<>|=|>|<|LIKE)\s*(.+)$", RegexOptions.IgnoreCase);
-            if (!m.Success) return true;
+            if (!m.Success) return false;
             string leftVal = ResolveValue(row, m.Groups[1].Value) ?? "";
             string op = m.Groups[2].Value.ToUpperInvariant();
             string rightRaw = m.Groups[3].Value.Trim();
@@ -1480,16 +1530,16 @@ namespace JavaFarmer.Plugin.Sql
                 string pat = "^" + Regex.Escape(rightVal).Replace("%", ".*").Replace("_", ".") + "$";
                 return Regex.IsMatch(leftVal, pat, RegexOptions.IgnoreCase);
             }
-            if (TryNum(leftVal, out double ln) && TryNum(rightVal, out double rn))
+            if (TryNum(leftVal, out double ln2) && TryNum(rightVal, out double rn2))
             {
                 switch (op)
                 {
-                    case "=": return Math.Abs(ln - rn) < 1e-9;
-                    case "!=": case "<>": return Math.Abs(ln - rn) >= 1e-9;
-                    case ">": return ln > rn;
-                    case ">=": return ln >= rn;
-                    case "<": return ln < rn;
-                    case "<=": return ln <= rn;
+                    case "=": return Math.Abs(ln2 - rn2) < 1e-9;
+                    case "!=": case "<>": return Math.Abs(ln2 - rn2) >= 1e-9;
+                    case ">": return ln2 > rn2;
+                    case ">=": return ln2 >= rn2;
+                    case "<": return ln2 < rn2;
+                    case "<=": return ln2 <= rn2;
                 }
             }
             int cmp = string.Compare(leftVal, rightVal, StringComparison.OrdinalIgnoreCase);
@@ -1531,20 +1581,49 @@ namespace JavaFarmer.Plugin.Sql
             return null;
         }
 
+        private static int FindTopLevelKeywordIndex(string text, string keyword, int startAt)
+        {
+            bool inSingle = false;
+            int depth = 0;
+            for (int i = startAt; i <= text.Length - keyword.Length; i++)
+            {
+                char c = text[i];
+                if (c == '\'')
+                {
+                    if (inSingle && i + 1 < text.Length && text[i + 1] == '\'') { i++; continue; }
+                    inSingle = !inSingle;
+                    continue;
+                }
+                if (inSingle) continue;
+                if (c == '(') { depth++; continue; }
+                if (c == ')') { depth = Math.Max(0, depth - 1); continue; }
+                if (depth != 0) continue;
+
+                if (string.Compare(text, i, keyword, 0, keyword.Length, StringComparison.OrdinalIgnoreCase) == 0)
+                {
+                    bool leftOk = i == 0 || (!char.IsLetterOrDigit(text[i - 1]) && text[i - 1] != '_');
+                    int after = i + keyword.Length;
+                    bool rightOk = after >= text.Length || (!char.IsLetterOrDigit(text[after]) && text[after] != '_');
+                    if (leftOk && rightOk) return i;
+                }
+            }
+            return -1;
+        }
+
         private static string ExtractClause(ref string rest, string clauseName, params string[] nextClauses)
         {
-            var startMatch = Regex.Match(rest, @"\b" + Regex.Escape(clauseName) + @"\b", RegexOptions.IgnoreCase);
-            if (!startMatch.Success) return null;
-            int contentStart = startMatch.Index + startMatch.Length;
+            int startIdx = FindTopLevelKeywordIndex(rest, clauseName, 0);
+            if (startIdx < 0) return null;
+            int contentStart = startIdx + clauseName.Length;
             int contentEnd = rest.Length;
             foreach (var next in nextClauses)
             {
-                var nm = Regex.Match(rest.Substring(contentStart), @"\b" + Regex.Escape(next) + @"\b", RegexOptions.IgnoreCase);
-                if (nm.Success && contentStart + nm.Index < contentEnd)
-                    contentEnd = contentStart + nm.Index;
+                int nextIdx = FindTopLevelKeywordIndex(rest, next, contentStart);
+                if (nextIdx >= 0 && nextIdx < contentEnd)
+                    contentEnd = nextIdx;
             }
             string captured = rest.Substring(contentStart, contentEnd - contentStart).Trim();
-            rest = rest.Substring(0, startMatch.Index) + rest.Substring(contentEnd);
+            rest = rest.Substring(0, startIdx) + rest.Substring(contentEnd);
             return captured;
         }
 
@@ -1562,8 +1641,20 @@ namespace JavaFarmer.Plugin.Sql
             var lines = sql.Replace("\r\n", "\n").Split('\n');
             return string.Join("\n", lines.Select(l =>
             {
-                int idx = l.IndexOf("--", StringComparison.Ordinal);
-                return idx >= 0 ? l.Substring(0, idx) : l;
+                bool inSingle = false;
+                for (int i = 0; i < l.Length; i++)
+                {
+                    if (l[i] == '\'')
+                    {
+                        if (inSingle && i + 1 < l.Length && l[i + 1] == '\'') { i++; continue; }
+                        inSingle = !inSingle;
+                    }
+                    else if (!inSingle && l[i] == '-' && i + 1 < l.Length && l[i + 1] == '-')
+                    {
+                        return l.Substring(0, i);
+                    }
+                }
+                return l;
             }));
         }
 

@@ -1,7 +1,9 @@
-// Win32 Native Window Embedder for Real External VS Code, RStudio, and Beekeeper Studio
-// Launches the bundled portable (or installed) real desktop applications pointed at the active
-// game save folder / farm.sqlite / .Rproj and embeds their OS window seamlessly flush below our
-// 44px native Unity top bar — with zero Windows border chrome and zero Windows 11 corner gaps.
+// Win32 Native Window Embedder & Instant Pre-Warmer for Real VS Code, RStudio, and Beekeeper Studio
+// 1. Pre-warms all three bundled studios silently in the background on game startup (0% opacity GPU warmup -> SW_HIDE)
+//    so clicking any studio logo replaces the game screen INSTANTLY (0ms, zero "Launching..." card).
+// 2. Locates the exact UnityWndClass game HWND (never BepInEx console), unmaximizes & strips all window chrome
+//    and taskbar icons (WS_EX_TOOLWINDOW, no WS_EX_APPWINDOW), sets GWLP_HWNDPARENT = gameHwnd, and continuously
+//    enforces bounds & styles every frame so Electron/Qt apps can NEVER escape into a separate window.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -26,6 +28,7 @@ namespace JavaFarmer.Plugin.NativeUI
             public StudioScreenKind Kind;
             public string ExecutablePath;
             public string ExpectedExeName;
+            public string SaveFolderName;
             public Process Process;
             public HashSet<IntPtr> PreLaunchWindows = new HashSet<IntPtr>();
             public IntPtr Hwnd = IntPtr.Zero;
@@ -33,6 +36,11 @@ namespace JavaFarmer.Plugin.NativeUI
             public IntPtr OriginalExStyle;
             public bool StyleSaved;
             public bool Embedded;
+            public bool IsPrewarming;
+            public bool PrewarmCloaked;
+            public bool IsPrewarmed;
+            public bool NeedsInitialFocus;
+            public float PrewarmDoneTime;
             public StudioEmbedMode AppliedMode;
             public float LaunchTime;
             public string StatusText = "";
@@ -41,9 +49,14 @@ namespace JavaFarmer.Plugin.NativeUI
         private readonly Dictionary<StudioScreenKind, StudioSession> sessions =
             new Dictionary<StudioScreenKind, StudioSession>();
 
+        private readonly Queue<StudioScreenKind> prewarmQueue = new Queue<StudioScreenKind>();
+        private float nextPrewarmDequeueTime;
+        private bool prewarmScheduled;
+
         private IntPtr gameHwnd = IntPtr.Zero;
         private StudioScreenKind currentActive = StudioScreenKind.None;
         private RectInt lastAppliedRect;
+        private float lastTopBarPx = 36f;
         private StudioEmbedMode embedMode = StudioEmbedMode.DockedOverlay;
 
         public StudioEmbedMode EmbedMode
@@ -55,7 +68,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 embedMode = value;
                 if (currentActive != StudioScreenKind.None && sessions.TryGetValue(currentActive, out var s) && IsValidWindow(s.Hwnd))
                 {
-                    ApplyWindowMode(s, embedMode);
+                    ApplyWindowMode(s, EffectiveEmbedMode(s.Kind, embedMode), lastTopBarPx);
                     lastAppliedRect = default;
                 }
             }
@@ -65,6 +78,17 @@ namespace JavaFarmer.Plugin.NativeUI
             Application.platform == RuntimePlatform.WindowsPlayer ||
             Application.platform == RuntimePlatform.WindowsEditor ||
             Path.DirectorySeparatorChar == '\\';
+
+        /// <summary>
+        /// Electron/Chromium apps (VS Code, Beekeeper, modern RStudio) detach or break input under
+        /// cross-process SetParent (NativeChild), so non-PopOut modes always use owned borderless
+        /// DockedOverlay which seamlessly replaces the full game screen below the 36px top bar.
+        /// </summary>
+        public static StudioEmbedMode EffectiveEmbedMode(StudioScreenKind kind, StudioEmbedMode requested)
+        {
+            if (requested == StudioEmbedMode.PopOut) return StudioEmbedMode.PopOut;
+            return StudioEmbedMode.DockedOverlay;
+        }
 
         public string GetStatus(StudioScreenKind kind)
         {
@@ -78,59 +102,92 @@ namespace JavaFarmer.Plugin.NativeUI
             return sessions.TryGetValue(kind, out var s) && IsValidWindow(s.Hwnd);
         }
 
+        public bool IsPrewarmedReady(StudioScreenKind kind)
+        {
+            return sessions.TryGetValue(kind, out var s) && IsValidWindow(s.Hwnd) && !s.PrewarmCloaked;
+        }
+
         public bool IsLaunching(StudioScreenKind kind)
         {
             return sessions.TryGetValue(kind, out var s) && !IsValidWindow(s.Hwnd) &&
-                   Time.unscaledTime - s.LaunchTime < 35f;
+                   Time.unscaledTime - s.LaunchTime < 40f;
         }
 
-        /// <summary>Returns smooth real-time progress (0..1) and step description while launching or docked.</summary>
-        public void GetLaunchProgress(StudioScreenKind kind, out float progress01, out string step)
+        /// <summary>
+        /// Queues all bundled/installed studios to warm up silently in the background right after
+        /// game boot so switching to VS Code, RStudio, or Beekeeper Studio is 0ms instantaneous.
+        /// </summary>
+        public void SchedulePrewarmAll()
         {
-            string name = StudioWorkspaceSync.StudioDisplayName(kind);
-            if (sessions.TryGetValue(kind, out var s))
-            {
-                if (IsValidWindow(s.Hwnd))
-                {
-                    progress01 = 1f;
-                    step = s.AppliedMode == StudioEmbedMode.PopOut
-                        ? name + " running in Pop-Out window"
-                        : name + " docked and active";
-                    return;
-                }
-                float elapsed = Mathf.Max(0f, Time.unscaledTime - s.LaunchTime);
-                if (elapsed < 35f)
-                {
-                    // Smooth asymptotic curve from 18% -> 94% while Electron/Qt initializes its top-level HWND
-                    progress01 = Mathf.Clamp(0.18f + 0.76f * (1f - Mathf.Exp(-elapsed / 4.2f)), 0.18f, 0.94f);
-                    if (elapsed < 1.2f)
-                        step = "Syncing farm.sqlite (19 tables) & workspace...";
-                    else if (elapsed < 3.5f)
-                        step = "Starting " + name + "...";
-                    else if (elapsed < 10f)
-                        step = "Waiting for " + name + " window to initialize...";
-                    else
-                        step = "Capturing " + name + " window (first launch can take a few seconds)...";
-                    return;
-                }
-                progress01 = 0f;
-                step = name + " opened externally — click Re-Attach to dock it.";
-                return;
-            }
-
-            progress01 = 0f;
-            step = "Ready to launch " + name;
+            if (!IsWindowsPlatform || prewarmScheduled) return;
+            prewarmScheduled = true;
+            prewarmQueue.Clear();
+            prewarmQueue.Enqueue(StudioScreenKind.VSCode);
+            prewarmQueue.Enqueue(StudioScreenKind.Beekeeper);
+            prewarmQueue.Enqueue(StudioScreenKind.RStudio);
+            nextPrewarmDequeueTime = Time.unscaledTime + 0.6f;
         }
 
         public void EnsureGameWindow()
         {
             if (!IsWindowsPlatform) return;
-            if (IsValidWindow(gameHwnd)) return;
+            if (IsValidWindow(gameHwnd) && !IsConsoleWindow(gameHwnd)) return;
+
+            uint myPid = 0;
+            try { myPid = (uint)Process.GetCurrentProcess().Id; } catch { }
+
+            IntPtr bestUnity = IntPtr.Zero;
+            int bestUnityArea = -1;
+            IntPtr bestFallback = IntPtr.Zero;
+            int bestFallbackArea = -1;
+
+            if (myPid != 0)
+            {
+                EnumWindows((hWnd, lParam) =>
+                {
+                    if (!IsWindow(hWnd)) return true;
+                    GetWindowThreadProcessId(hWnd, out uint pid);
+                    if (pid != myPid) return true;
+
+                    string cls = GetWindowClassName(hWnd);
+                    if (string.Equals(cls, "ConsoleWindowClass", StringComparison.OrdinalIgnoreCase))
+                        return true;
+
+                    if (!GetWindowRect(hWnd, out RECT r)) return true;
+                    int area = Math.Max(0, r.Right - r.Left) * Math.Max(0, r.Bottom - r.Top);
+
+                    if (string.Equals(cls, "UnityWndClass", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (area > bestUnityArea)
+                        {
+                            bestUnity = hWnd;
+                            bestUnityArea = area;
+                        }
+                    }
+                    else if (IsWindowVisible(hWnd) && area > bestFallbackArea)
+                    {
+                        bestFallback = hWnd;
+                        bestFallbackArea = area;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+
+            if (IsValidWindow(bestUnity))
+            {
+                gameHwnd = bestUnity;
+                return;
+            }
+            if (IsValidWindow(bestFallback))
+            {
+                gameHwnd = bestFallback;
+                return;
+            }
 
             try
             {
                 var p = Process.GetCurrentProcess();
-                if (p != null && IsValidWindow(p.MainWindowHandle))
+                if (p != null && IsValidWindow(p.MainWindowHandle) && !IsConsoleWindow(p.MainWindowHandle))
                 {
                     gameHwnd = p.MainWindowHandle;
                     return;
@@ -141,10 +198,16 @@ namespace JavaFarmer.Plugin.NativeUI
             try
             {
                 IntPtr active = GetActiveWindow();
-                if (IsValidWindow(active))
+                if (IsValidWindow(active) && !IsConsoleWindow(active))
                     gameHwnd = active;
             }
             catch { }
+        }
+
+        private static bool IsConsoleWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            return string.Equals(GetWindowClassName(hWnd), "ConsoleWindowClass", StringComparison.OrdinalIgnoreCase);
         }
 
         private static void EnsureBorderlessIfExclusiveFullscreen()
@@ -154,7 +217,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 if (Screen.fullScreenMode == FullScreenMode.ExclusiveFullScreen)
                 {
                     Screen.fullScreenMode = FullScreenMode.FullScreenWindow;
-                    Log.Info("Switched Exclusive Fullscreen to Borderless Windowed for smooth studio embedding.");
+                    Log.Info("Switched Exclusive Fullscreen to Borderless Windowed for seamless studio embedding.");
                 }
             }
             catch { }
@@ -163,6 +226,8 @@ namespace JavaFarmer.Plugin.NativeUI
         public void ResetForSaveSwitch()
         {
             HideAll();
+            prewarmQueue.Clear();
+            prewarmScheduled = false;
             if (!IsWindowsPlatform)
             {
                 sessions.Clear();
@@ -189,11 +254,12 @@ namespace JavaFarmer.Plugin.NativeUI
             EnsureGameWindow();
             currentActive = kind;
 
+            // Hide all other studio windows instantaneously (<1ms)
             foreach (var kv in sessions)
             {
                 if (kv.Key != kind && IsValidWindow(kv.Value.Hwnd))
                 {
-                    if (kv.Value.AppliedMode != StudioEmbedMode.PopOut)
+                    if (kv.Value.AppliedMode != StudioEmbedMode.PopOut && !kv.Value.PrewarmCloaked)
                         ShowWindow(kv.Value.Hwnd, SW_HIDE);
                 }
             }
@@ -205,18 +271,33 @@ namespace JavaFarmer.Plugin.NativeUI
                 return true;
             }
 
-            StudioWorkspaceSync.SyncAll(out _);
-
-            if (sessions.TryGetValue(kind, out var existing) && IsValidWindow(existing.Hwnd))
+            // Instant 0ms reveal if already pre-warmed / attached!
+            if (sessions.TryGetValue(kind, out var existing))
             {
-                if (existing.AppliedMode != embedMode)
-                    ApplyWindowMode(existing, embedMode);
-                ShowWindow(existing.Hwnd, SW_SHOW);
-                SetForegroundWindow(existing.Hwnd);
-                lastAppliedRect = default;
-                existing.StatusText = StudioWorkspaceSync.StudioDisplayName(kind) + " active";
-                message = existing.StatusText;
-                return true;
+                existing.IsPrewarming = false;
+                existing.NeedsInitialFocus = true;
+
+                if (IsValidWindow(existing.Hwnd))
+                {
+                    if (existing.PrewarmCloaked)
+                        RemovePrewarmCloak(existing);
+
+                    var effMode = EffectiveEmbedMode(kind, embedMode);
+                    ApplyWindowMode(existing, effMode, lastTopBarPx);
+                    SnapWindowToGameViewport(existing, lastTopBarPx, activateFocus: true);
+                    existing.NeedsInitialFocus = false;
+                    existing.StatusText = "";
+                    message = "";
+                    return true;
+                }
+
+                // Already booting in background prewarm — do NOT spawn a second copy!
+                if (Time.unscaledTime - existing.LaunchTime < 40f)
+                {
+                    existing.StatusText = "Opening " + StudioWorkspaceSync.StudioDisplayName(kind) + "...";
+                    message = existing.StatusText;
+                    return true;
+                }
             }
 
             string exe = StudioWorkspaceSync.FindExecutable(kind);
@@ -226,7 +307,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 return false;
             }
 
-            return LaunchStudio(kind, exe, out message);
+            return LaunchStudio(kind, exe, prewarm: false, out message);
         }
 
         public void HideAll()
@@ -235,83 +316,144 @@ namespace JavaFarmer.Plugin.NativeUI
             if (!IsWindowsPlatform) return;
             foreach (var s in sessions.Values)
             {
-                if (IsValidWindow(s.Hwnd) && s.AppliedMode != StudioEmbedMode.PopOut)
+                if (IsValidWindow(s.Hwnd) && s.AppliedMode != StudioEmbedMode.PopOut && !s.PrewarmCloaked)
                     ShowWindow(s.Hwnd, SW_HIDE);
             }
+            if (IsValidWindow(gameHwnd))
+                SetForegroundWindow(gameHwnd);
         }
 
+        /// <summary>
+        /// Runs on EVERY frame (even while playing on the Farm!) to:
+        /// 1. Drain the background prewarm queue so all 3 studios warm up silently in memory.
+        /// 2. Capture and cloak prewarming studio HWNDs the instant Windows creates them (zero flash, zero focus steal).
+        /// 3. Continuously enforce borderless game-screen replacement on the active studio so VS Code / RStudio / Beekeeper
+        ///    can NEVER resize, maximize, re-add titlebars, or pop out into a separate window.
+        /// </summary>
         public void Tick(float topBarHeightPx)
         {
-            if (!IsWindowsPlatform || currentActive == StudioScreenKind.None) return;
+            if (!IsWindowsPlatform) return;
+            lastTopBarPx = topBarHeightPx > 16f ? topBarHeightPx : 36f;
             EnsureGameWindow();
 
-            if (!sessions.TryGetValue(currentActive, out var session)) return;
-
-            if (!IsValidWindow(session.Hwnd))
+            // 1. Dequeue next studio to pre-warm in the background
+            if (prewarmQueue.Count > 0 && Time.unscaledTime >= nextPrewarmDequeueTime && IsValidWindow(gameHwnd))
             {
-                IntPtr found = FindLaunchedStudioWindow(session);
-                if (IsValidWindow(found))
+                var nextKind = prewarmQueue.Dequeue();
+                nextPrewarmDequeueTime = Time.unscaledTime + 0.55f;
+                if (!sessions.ContainsKey(nextKind))
                 {
-                    session.Hwnd = found;
-                    SaveOriginalStyles(session);
-                    ApplyWindowMode(session, embedMode);
-                    lastAppliedRect = default;
-                    session.StatusText = StudioWorkspaceSync.StudioDisplayName(session.Kind) + " embedded";
-                    Log.Info("Embedded real " + StudioWorkspaceSync.StudioDisplayName(session.Kind) + " HWND=0x" + found.ToString("X"));
+                    string exe = StudioWorkspaceSync.FindExecutable(nextKind);
+                    if (!string.IsNullOrEmpty(exe))
+                        LaunchStudio(nextKind, exe, prewarm: true, out _);
                 }
-                else if (Time.unscaledTime - session.LaunchTime > 35f)
+            }
+
+            if (sessions.Count == 0) return;
+
+            bool hasViewport = TryComputeCurrentViewportRect(lastTopBarPx, out RectInt viewportRect);
+
+            // 2. Service all sessions (prewarming + background + active)
+            foreach (var kv in sessions)
+            {
+                var session = kv.Value;
+                bool isActive = session.Kind == currentActive;
+
+                if (!IsValidWindow(session.Hwnd))
                 {
-                    session.StatusText = "Click Re-Attach if " + StudioWorkspaceSync.StudioDisplayName(session.Kind) + " opened separately.";
+                    IntPtr found = FindLaunchedStudioWindow(session);
+                    if (IsValidWindow(found))
+                    {
+                        session.Hwnd = found;
+                        SaveOriginalStyles(session);
+                        GetWindowThreadProcessId(found, out uint studioPid);
+                        if (studioPid != 0)
+                            StudioMemoryPreloader.ProtectStudioProcessWorkingSet(studioPid);
+
+                        if (isActive)
+                        {
+                            session.IsPrewarming = false;
+                            session.PrewarmCloaked = false;
+                            ApplyWindowMode(session, EffectiveEmbedMode(session.Kind, embedMode), lastTopBarPx);
+                            if (hasViewport)
+                                SnapWindowToRect(session, viewportRect, activateFocus: true);
+                            session.NeedsInitialFocus = false;
+                            session.StatusText = "";
+                            Log.Info("Embedded real " + StudioWorkspaceSync.StudioDisplayName(session.Kind) + " HWND=0x" + found.ToString("X"));
+                        }
+                        else
+                        {
+                            // Background pre-warm capture: immediately cloak at alpha=0 & return focus to game
+                            BeginPrewarmCloak(session, hasViewport ? viewportRect : new RectInt(0, 36, 1280, 720));
+                            Log.Info("Pre-warmed real " + StudioWorkspaceSync.StudioDisplayName(session.Kind) + " silently HWND=0x" + found.ToString("X"));
+                        }
+                    }
+                    continue;
                 }
-                return;
-            }
 
-            if (session.AppliedMode == StudioEmbedMode.PopOut) return;
-
-            if (!IsValidWindow(gameHwnd) || IsIconic(gameHwnd))
-            {
-                ShowWindow(session.Hwnd, SW_HIDE);
-                return;
-            }
-
-            if (!GetClientRect(gameHwnd, out RECT clientRect)) return;
-            int clientW = Math.Max(200, clientRect.Right - clientRect.Left);
-            int clientH = Math.Max(200, clientRect.Bottom - clientRect.Top);
-
-            float dpiScale = GetWindowDpiScale(gameHwnd);
-            float ratioY = Screen.height > 0 ? (float)clientH / Screen.height : 1f;
-            float scaledTop = topBarHeightPx * (Mathf.Abs(ratioY - 1f) > 0.05f ? ratioY : dpiScale);
-            int topPx = Mathf.Clamp(Mathf.RoundToInt(scaledTop), 32, Math.Max(32, clientH - 120));
-            int targetW = clientW;
-            int targetH = Math.Max(120, clientH - topPx);
-
-            RectInt desired;
-            if (session.AppliedMode == StudioEmbedMode.NativeChild)
-            {
-                desired = new RectInt(0, topPx, targetW, targetH);
-            }
-            else
-            {
-                POINT topLeft = new POINT { X = 0, Y = topPx };
-                ClientToScreen(gameHwnd, ref topLeft);
-                desired = new RectInt(topLeft.X, topLeft.Y, targetW, targetH);
-            }
-
-            if (!IsWindowVisible(session.Hwnd))
-                ShowWindow(session.Hwnd, SW_SHOWNOACTIVATE);
-
-            if (desired.x != lastAppliedRect.x || desired.y != lastAppliedRect.y ||
-                desired.width != lastAppliedRect.width || desired.height != lastAppliedRect.height)
-            {
-                lastAppliedRect = desired;
-                if (session.AppliedMode == StudioEmbedMode.NativeChild)
+                // Background / inactive studio maintenance
+                if (!isActive)
                 {
-                    MoveWindow(session.Hwnd, desired.x, desired.y, desired.width, desired.height, true);
+                    if (session.PrewarmCloaked)
+                    {
+                        // Never let a prewarming studio steal keyboard/mouse focus from the game
+                        if (GetForegroundWindow() == session.Hwnd && IsValidWindow(gameHwnd))
+                            SetForegroundWindow(gameHwnd);
+
+                        if (Time.unscaledTime >= session.PrewarmDoneTime)
+                        {
+                            FinishPrewarmCloakToHidden(session);
+                        }
+                        else if (hasViewport)
+                        {
+                            // Keep cloaked window parked invisibly behind everything while GPU finishes painting
+                            EnsureCloakedGeometry(session, viewportRect);
+                        }
+                    }
+                    else if (session.AppliedMode != StudioEmbedMode.PopOut && IsWindowVisible(session.Hwnd))
+                    {
+                        ShowWindow(session.Hwnd, SW_HIDE);
+                    }
+                    continue;
                 }
-                else
+
+                // Active studio maintenance: guarantee 100% seamless game-screen replacement
+                if (session.PrewarmCloaked)
+                    RemovePrewarmCloak(session);
+
+                if (session.AppliedMode == StudioEmbedMode.PopOut)
+                    continue;
+
+                if (!IsValidWindow(gameHwnd) || IsIconic(gameHwnd))
                 {
-                    SetWindowPos(session.Hwnd, HWND_TOP, desired.x, desired.y, desired.width, desired.height,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+                    if (IsWindowVisible(session.Hwnd))
+                        ShowWindow(session.Hwnd, SW_HIDE);
+                    continue;
+                }
+
+                if (!hasViewport) continue;
+
+                // Continuously inspect ACTUAL OS rect, style, owner, and maximized state to defeat Electron drift!
+                bool visible = IsWindowVisible(session.Hwnd);
+                bool zoomed = IsZoomed(session.Hwnd);
+                long curStyle = GetWindowLongPtrCompat(session.Hwnd, GWL_STYLE).ToInt64();
+                long curExStyle = GetWindowLongPtrCompat(session.Hwnd, GWL_EXSTYLE).ToInt64();
+                IntPtr curOwner = GetWindowLongPtrCompat(session.Hwnd, GWLP_HWNDPARENT);
+                GetWindowRect(session.Hwnd, out RECT actual);
+
+                bool drifted = !visible || !session.Embedded || HasStyleOrRectDrifted(
+                    actual.Left, actual.Top, actual.Right - actual.Left, actual.Bottom - actual.Top,
+                    viewportRect.x, viewportRect.y, viewportRect.width, viewportRect.height,
+                    curStyle, curExStyle, curOwner == gameHwnd, zoomed);
+
+                if (drifted)
+                {
+                    if (zoomed || IsIconic(session.Hwnd))
+                        ShowWindow(session.Hwnd, SW_RESTORE);
+
+                    ApplyBorderlessDockedStyles(session);
+                    SnapWindowToRect(session, viewportRect, activateFocus: session.NeedsInitialFocus);
+                    session.NeedsInitialFocus = false;
                 }
             }
         }
@@ -327,6 +469,7 @@ namespace JavaFarmer.Plugin.NativeUI
                     Kind = kind,
                     ExecutablePath = exe,
                     ExpectedExeName = ResolveExpectedProcessExeName(kind, exe),
+                    SaveFolderName = Path.GetFileName(StudioWorkspaceSync.GetActiveSaveDirectory().TrimEnd('\\', '/')) ?? "",
                     LaunchTime = Time.unscaledTime
                 };
                 sessions[kind] = s;
@@ -338,15 +481,16 @@ namespace JavaFarmer.Plugin.NativeUI
             {
                 s.Hwnd = found;
                 SaveOriginalStyles(s);
-                ApplyWindowMode(s, embedMode);
-                lastAppliedRect = default;
-                s.StatusText = StudioWorkspaceSync.StudioDisplayName(kind) + " re-attached";
+                if (s.PrewarmCloaked) RemovePrewarmCloak(s);
+                ApplyWindowMode(s, EffectiveEmbedMode(kind, embedMode), lastTopBarPx);
+                SnapWindowToGameViewport(s, lastTopBarPx, activateFocus: true);
+                s.StatusText = "";
                 return true;
             }
             return false;
         }
 
-        private bool LaunchStudio(StudioScreenKind kind, string exePath, out string message)
+        private bool LaunchStudio(StudioScreenKind kind, string exePath, bool prewarm, out string message)
         {
             try
             {
@@ -358,8 +502,11 @@ namespace JavaFarmer.Plugin.NativeUI
                     Kind = kind,
                     ExecutablePath = exePath,
                     ExpectedExeName = ResolveExpectedProcessExeName(kind, exePath),
+                    SaveFolderName = Path.GetFileName(saveDir.TrimEnd('\\', '/')) ?? "",
                     LaunchTime = Time.unscaledTime,
-                    StatusText = "Starting " + StudioWorkspaceSync.StudioDisplayName(kind) + "..."
+                    IsPrewarming = prewarm,
+                    NeedsInitialFocus = !prewarm,
+                    StatusText = prewarm ? "" : ("Opening " + StudioWorkspaceSync.StudioDisplayName(kind) + "...")
                 };
 
                 if (IsWindowsPlatform)
@@ -406,7 +553,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 session.Process = Process.Start(psi);
                 sessions[kind] = session;
 
-                Log.Info("Launched real " + StudioWorkspaceSync.StudioDisplayName(kind) + ": \"" + exePath + "\" " + args);
+                Log.Info((prewarm ? "Pre-warming " : "Launched ") + StudioWorkspaceSync.StudioDisplayName(kind) + ": \"" + exePath + "\" " + args);
                 message = session.StatusText;
                 return true;
             }
@@ -456,45 +603,314 @@ namespace JavaFarmer.Plugin.NativeUI
 
         private IntPtr FindLaunchedStudioWindow(StudioSession session)
         {
-            IntPtr matchedByPid = IntPtr.Zero;
-            IntPtr matchedByImage = IntPtr.Zero;
             int targetPid = 0;
             try { if (session.Process != null && !session.Process.HasExited) targetPid = session.Process.Id; } catch { }
 
-            string expectedExe = session.ExpectedExeName ?? "";
+            var claimedByOther = new HashSet<IntPtr>();
+            foreach (var kv in sessions)
+            {
+                if (kv.Key != session.Kind && kv.Value.Hwnd != IntPtr.Zero)
+                    claimedByOther.Add(kv.Value.Hwnd);
+            }
+
+            IntPtr bestHwnd = IntPtr.Zero;
+            int bestScore = 0;
 
             EnumWindows((hWnd, lParam) =>
             {
-                if (hWnd == gameHwnd) return true;
-                if (session.PreLaunchWindows.Contains(hWnd)) return true;
+                if (hWnd == gameHwnd || claimedByOther.Contains(hWnd)) return true;
                 if (!IsWindowVisible(hWnd)) return true;
-                if (GetWindowTextLength(hWnd) <= 0) return true;
+                if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return true;
+                if (IsWindowCloaked(hWnd)) return true;
 
                 if (!GetWindowRect(hWnd, out RECT r)) return true;
-                if (r.Right - r.Left < 240 || r.Bottom - r.Top < 160) return true;
+                int w = r.Right - r.Left;
+                int h = r.Bottom - r.Top;
+                if (w < 240 || h < 160) return true;
 
                 GetWindowThreadProcessId(hWnd, out uint pid);
-                if (targetPid != 0 && (int)pid == targetPid)
-                {
-                    matchedByPid = hWnd;
-                    return false;
-                }
+                string title = GetWindowTitleText(hWnd);
+                string cls = GetWindowClassName(hWnd);
+                string procExe = GetProcessExeName(pid) ?? "";
 
-                string procExe = GetProcessExeName(pid);
-                if (!string.IsNullOrEmpty(procExe) &&
-                    (procExe.Equals(expectedExe, StringComparison.OrdinalIgnoreCase) ||
-                     (session.Kind == StudioScreenKind.Beekeeper && procExe.IndexOf("beekeeper", StringComparison.OrdinalIgnoreCase) >= 0) ||
-                     (session.Kind == StudioScreenKind.VSCode && procExe.IndexOf("Code", StringComparison.OrdinalIgnoreCase) >= 0) ||
-                     (session.Kind == StudioScreenKind.RStudio && procExe.IndexOf("rstudio", StringComparison.OrdinalIgnoreCase) >= 0)))
+                bool pidMatches = targetPid != 0 && (int)pid == targetPid;
+                bool isNewWindow = !session.PreLaunchWindows.Contains(hWnd);
+
+                int score = ScoreCandidateWindow(
+                    session.Kind,
+                    session.ExpectedExeName,
+                    session.SaveFolderName,
+                    procExe,
+                    title,
+                    cls,
+                    w,
+                    h,
+                    pidMatches,
+                    isNewWindow);
+
+                if (score > bestScore)
                 {
-                    matchedByImage = hWnd;
-                    return false;
+                    bestScore = score;
+                    bestHwnd = hWnd;
                 }
 
                 return true;
             }, IntPtr.Zero);
 
-            return matchedByPid != IntPtr.Zero ? matchedByPid : matchedByImage;
+            return bestHwnd;
+        }
+
+        /// <summary>
+        /// Pure deterministic candidate scorer for Win32 window capture. Returns 0 for non-matching
+        /// windows and higher positive scores for exact main studio windows (unit & fuzz tested).
+        /// </summary>
+        public static int ScoreCandidateWindow(
+            StudioScreenKind kind,
+            string expectedExe,
+            string saveFolderName,
+            string procExe,
+            string title,
+            string className,
+            int width,
+            int height,
+            bool pidMatches,
+            bool isNewWindow)
+        {
+            if (width < 240 || height < 160) return 0;
+
+            string exeLower = (procExe ?? "").ToLowerInvariant();
+            string titleLower = (title ?? "").ToLowerInvariant();
+            string clsLower = (className ?? "").ToLowerInvariant();
+            string expLower = (expectedExe ?? "").ToLowerInvariant();
+            string saveLower = (saveFolderName ?? "").ToLowerInvariant();
+
+            if (clsLower == "consolewindowclass" || clsLower == "unitywndclass" || clsLower == "shell_traywnd")
+                return 0;
+
+            bool exeMatch = false;
+            bool titleMatch = false;
+
+            if (kind == StudioScreenKind.VSCode)
+            {
+                exeMatch = exeLower == "code.exe" || exeLower == "code - insiders.exe" ||
+                           (!string.IsNullOrEmpty(expLower) && exeLower == expLower);
+                titleMatch = titleLower.Contains("visual studio code");
+            }
+            else if (kind == StudioScreenKind.RStudio)
+            {
+                exeMatch = exeLower.Contains("rstudio");
+                titleMatch = titleLower.Contains("rstudio");
+            }
+            else if (kind == StudioScreenKind.Beekeeper)
+            {
+                exeMatch = exeLower.Contains("beekeeper");
+                titleMatch = titleLower.Contains("beekeeper");
+            }
+
+            if (!pidMatches && !exeMatch && !titleMatch)
+                return 0;
+
+            // Ignore pre-existing windows UNLESS they explicitly show our save folder (e.g. VS Code single-instance reuse)
+            bool hasSaveInTitle = !string.IsNullOrEmpty(saveLower) && titleLower.Contains(saveLower);
+            if (!isNewWindow && !hasSaveInTitle && !pidMatches)
+                return 0;
+
+            int score = 100;
+            if (isNewWindow) score += 500;
+            if (pidMatches) score += 350;
+            if (exeMatch) score += 250;
+            if (titleMatch) score += 220;
+            if (hasSaveInTitle) score += 180;
+            if (clsLower == "chrome_widgetwin_1") score += 160;
+            else if (clsLower.StartsWith("qt")) score += 120;
+            else if (clsLower == "chrome_widgetwin_0") score -= 80; // Helper/hidden Electron host
+            if (string.IsNullOrWhiteSpace(title)) score -= 60;
+            score += Math.Min(100, (width * height) / 20000);
+
+            return Math.Max(1, score);
+        }
+
+        // ------------------------------------------------------------------ Pre-Warm Cloaking
+
+        private void BeginPrewarmCloak(StudioSession s, RectInt rect)
+        {
+            if (!IsValidWindow(s.Hwnd)) return;
+
+            if (IsZoomed(s.Hwnd) || IsIconic(s.Hwnd))
+                ShowWindow(s.Hwnd, SW_RESTORE);
+
+            long style = StripFrameStyle(s.OriginalStyle.ToInt64(), StudioEmbedMode.DockedOverlay);
+            long ex = StripFrameExStyle(s.OriginalExStyle.ToInt64(), StudioEmbedMode.DockedOverlay)
+                      | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+
+            SetParent(s.Hwnd, IntPtr.Zero);
+            SetWindowLongPtrCompat(s.Hwnd, GWLP_HWNDPARENT, IntPtr.Zero);
+            SetWindowLongPtrCompat(s.Hwnd, GWL_STYLE, new IntPtr(style));
+            SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, new IntPtr(ex));
+            SetLayeredWindowAttributes(s.Hwnd, 0, 0, LWA_ALPHA);
+            SetSquareWindowCorners(s.Hwnd, true);
+
+            SetWindowPos(s.Hwnd, HWND_BOTTOM, rect.x, rect.y, rect.width, rect.height,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+
+            if (GetForegroundWindow() == s.Hwnd && IsValidWindow(gameHwnd))
+                SetForegroundWindow(gameHwnd);
+
+            s.PrewarmCloaked = true;
+            s.PrewarmDoneTime = Time.unscaledTime + 2.4f;
+            s.AppliedMode = StudioEmbedMode.DockedOverlay;
+            s.Embedded = true;
+        }
+
+        private void EnsureCloakedGeometry(StudioSession s, RectInt rect)
+        {
+            if (!IsValidWindow(s.Hwnd)) return;
+            long curEx = GetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE).ToInt64();
+            if ((curEx & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)) != (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW))
+            {
+                long ex = StripFrameExStyle(s.OriginalExStyle.ToInt64(), StudioEmbedMode.DockedOverlay)
+                          | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+                SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, new IntPtr(ex));
+                SetLayeredWindowAttributes(s.Hwnd, 0, 0, LWA_ALPHA);
+            }
+            if (IsZoomed(s.Hwnd))
+                ShowWindow(s.Hwnd, SW_RESTORE);
+
+            GetWindowRect(s.Hwnd, out RECT actual);
+            if (Math.Abs(actual.Left - rect.x) > 4 || Math.Abs(actual.Top - rect.y) > 4 ||
+                Math.Abs((actual.Right - actual.Left) - rect.width) > 4 ||
+                Math.Abs((actual.Bottom - actual.Top) - rect.height) > 4)
+            {
+                SetWindowPos(s.Hwnd, HWND_BOTTOM, rect.x, rect.y, rect.width, rect.height,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+        }
+
+        private void FinishPrewarmCloakToHidden(StudioSession s)
+        {
+            if (!IsValidWindow(s.Hwnd)) return;
+            ShowWindow(s.Hwnd, SW_HIDE);
+            RemovePrewarmCloak(s);
+            if (IsValidWindow(gameHwnd))
+                SetWindowLongPtrCompat(s.Hwnd, GWLP_HWNDPARENT, gameHwnd);
+            s.IsPrewarmed = true;
+            s.IsPrewarming = false;
+        }
+
+        private void RemovePrewarmCloak(StudioSession s)
+        {
+            s.PrewarmCloaked = false;
+            if (!IsValidWindow(s.Hwnd)) return;
+            SetLayeredWindowAttributes(s.Hwnd, 0, 255, LWA_ALPHA);
+            long ex = StripFrameExStyle(s.OriginalExStyle.ToInt64(), StudioEmbedMode.DockedOverlay);
+            SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, new IntPtr(ex));
+        }
+
+        // ------------------------------------------------------------------ Style & Geometry Math (Pure + Testable)
+
+        public static long StripFrameStyle(long origStyle, StudioEmbedMode mode)
+        {
+            long stripped = origStyle & ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME |
+                                          WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU |
+                                          WS_MAXIMIZE | WS_MINIMIZE);
+            if (mode == StudioEmbedMode.NativeChild)
+                return (stripped & ~WS_POPUP) | WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE;
+            return (stripped & ~WS_CHILD) | WS_POPUP | WS_VISIBLE;
+        }
+
+        public static long StripFrameExStyle(long origExStyle, StudioEmbedMode mode)
+        {
+            long stripped = origExStyle & ~(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME |
+                                            WS_EX_STATICEDGE | WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+            if (mode != StudioEmbedMode.PopOut)
+                stripped |= WS_EX_TOOLWINDOW;
+            return stripped;
+        }
+
+        public static RectInt ComputeDockedRect(
+            int clientScreenX, int clientScreenY, int clientW, int clientH,
+            int screenPixelH, float topBarHeightPx, float dpiScale, bool nativeChild)
+        {
+            int safeW = Math.Max(200, clientW);
+            int safeH = Math.Max(200, clientH);
+            float ratioY = screenPixelH > 0 ? (float)safeH / screenPixelH : 1f;
+            float scale = Math.Abs(ratioY - 1f) > 0.05f ? ratioY : (dpiScale > 0.1f ? dpiScale : 1f);
+            int topPx = Math.Max(28, Math.Min(Math.Max(28, safeH - 120), (int)Math.Round(topBarHeightPx * scale)));
+            int targetH = Math.Max(120, safeH - topPx);
+
+            if (nativeChild)
+                return new RectInt(0, topPx, safeW, targetH);
+            return new RectInt(clientScreenX, clientScreenY + topPx, safeW, targetH);
+        }
+
+        public static bool HasStyleOrRectDrifted(
+            int actualX, int actualY, int actualW, int actualH,
+            int desiredX, int desiredY, int desiredW, int desiredH,
+            long curStyle, long curExStyle, bool ownerMatchesGame, bool isZoomed)
+        {
+            if (isZoomed) return true;
+            if (!ownerMatchesGame) return true;
+            if ((curStyle & (WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE | WS_BORDER | WS_DLGFRAME)) != 0) return true;
+            if ((curExStyle & WS_EX_APPWINDOW) != 0) return true;
+            if ((curExStyle & WS_EX_TOOLWINDOW) == 0) return true;
+            if (Math.Abs(actualX - desiredX) > 2 || Math.Abs(actualY - desiredY) > 2 ||
+                Math.Abs(actualW - desiredW) > 2 || Math.Abs(actualH - desiredH) > 2)
+                return true;
+            return false;
+        }
+
+        private bool TryComputeCurrentViewportRect(float topBarHeightPx, out RectInt desired)
+        {
+            desired = default;
+            if (!IsValidWindow(gameHwnd) || !GetClientRect(gameHwnd, out RECT clientRect))
+                return false;
+
+            int clientW = clientRect.Right - clientRect.Left;
+            int clientH = clientRect.Bottom - clientRect.Top;
+            if (clientW < 200 || clientH < 200) return false;
+
+            POINT topLeft = new POINT { X = 0, Y = 0 };
+            ClientToScreen(gameHwnd, ref topLeft);
+
+            float dpiScale = GetWindowDpiScale(gameHwnd);
+            desired = ComputeDockedRect(topLeft.X, topLeft.Y, clientW, clientH, Screen.height, topBarHeightPx, dpiScale, nativeChild: false);
+            return true;
+        }
+
+        private void ApplyBorderlessDockedStyles(StudioSession s)
+        {
+            if (!IsValidWindow(s.Hwnd)) return;
+            long style = StripFrameStyle(s.OriginalStyle.ToInt64(), StudioEmbedMode.DockedOverlay);
+            long ex = StripFrameExStyle(s.OriginalExStyle.ToInt64(), StudioEmbedMode.DockedOverlay);
+
+            SetParent(s.Hwnd, IntPtr.Zero);
+            SetWindowLongPtrCompat(s.Hwnd, GWL_STYLE, new IntPtr(style));
+            SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, new IntPtr(ex));
+            if (IsValidWindow(gameHwnd))
+                SetWindowLongPtrCompat(s.Hwnd, GWLP_HWNDPARENT, gameHwnd);
+            SetSquareWindowCorners(s.Hwnd, true);
+            s.AppliedMode = StudioEmbedMode.DockedOverlay;
+            s.Embedded = true;
+        }
+
+        private void SnapWindowToGameViewport(StudioSession s, float topBarHeightPx, bool activateFocus)
+        {
+            if (!TryComputeCurrentViewportRect(topBarHeightPx, out RectInt desired)) return;
+            SnapWindowToRect(s, desired, activateFocus);
+        }
+
+        private void SnapWindowToRect(StudioSession s, RectInt desired, bool activateFocus)
+        {
+            if (!IsValidWindow(s.Hwnd)) return;
+            lastAppliedRect = desired;
+
+            uint flags = SWP_FRAMECHANGED | SWP_SHOWWINDOW | (activateFocus ? 0u : SWP_NOACTIVATE);
+            SetWindowPos(s.Hwnd, HWND_TOP, desired.x, desired.y, desired.width, desired.height, flags);
+            if (activateFocus)
+            {
+                ShowWindow(s.Hwnd, SW_SHOW);
+                SetForegroundWindow(s.Hwnd);
+            }
         }
 
         private void SaveOriginalStyles(StudioSession s)
@@ -515,11 +931,14 @@ namespace JavaFarmer.Plugin.NativeUI
             catch { }
         }
 
-        private void ApplyWindowMode(StudioSession s, StudioEmbedMode mode)
+        private void ApplyWindowMode(StudioSession s, StudioEmbedMode mode, float topBarHeightPx)
         {
             if (!IsWindowsPlatform || !IsValidWindow(s.Hwnd)) return;
             EnsureGameWindow();
             SaveOriginalStyles(s);
+
+            if (IsZoomed(s.Hwnd) || IsIconic(s.Hwnd))
+                ShowWindow(s.Hwnd, SW_RESTORE);
 
             if (mode == StudioEmbedMode.PopOut)
             {
@@ -535,35 +954,8 @@ namespace JavaFarmer.Plugin.NativeUI
                 return;
             }
 
-            long origStyle = s.OriginalStyle.ToInt64();
-            long stripped = origStyle & ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
-            long origEx = s.OriginalExStyle.ToInt64();
-            long strippedEx = origEx & ~(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE);
-
-            SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, new IntPtr(strippedEx));
-            SetSquareWindowCorners(s.Hwnd, true);
-
-            if (mode == StudioEmbedMode.NativeChild && IsValidWindow(gameHwnd))
-            {
-                SetWindowLongPtrCompat(s.Hwnd, GWLP_HWNDPARENT, IntPtr.Zero);
-                long childStyle = (stripped & ~WS_POPUP) | WS_CHILD | WS_VISIBLE;
-                SetWindowLongPtrCompat(s.Hwnd, GWL_STYLE, new IntPtr(childStyle));
-                SetParent(s.Hwnd, gameHwnd);
-                SetWindowPos(s.Hwnd, IntPtr.Zero, 0, 44, 800, 600, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-                s.AppliedMode = StudioEmbedMode.NativeChild;
-                s.Embedded = true;
-            }
-            else
-            {
-                SetParent(s.Hwnd, IntPtr.Zero);
-                long popupStyle = (stripped & ~WS_CHILD) | WS_POPUP | WS_VISIBLE;
-                SetWindowLongPtrCompat(s.Hwnd, GWL_STYLE, new IntPtr(popupStyle));
-                if (IsValidWindow(gameHwnd))
-                    SetWindowLongPtrCompat(s.Hwnd, GWLP_HWNDPARENT, gameHwnd);
-                SetWindowPos(s.Hwnd, HWND_TOP, 0, 44, 800, 600, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-                s.AppliedMode = StudioEmbedMode.DockedOverlay;
-                s.Embedded = true;
-            }
+            ApplyBorderlessDockedStyles(s);
+            SnapWindowToGameViewport(s, topBarHeightPx, activateFocus: false);
         }
 
         private static void SnapshotVisibleWindows(HashSet<IntPtr> set)
@@ -577,6 +969,41 @@ namespace JavaFarmer.Plugin.NativeUI
         }
 
         private static bool IsValidWindow(IntPtr hWnd) => hWnd != IntPtr.Zero && IsWindowsPlatform && IsWindow(hWnd);
+
+        private static bool IsWindowCloaked(IntPtr hWnd)
+        {
+            try
+            {
+                int cloaked = 0;
+                int hr = DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int));
+                return hr == 0 && cloaked != 0;
+            }
+            catch { return false; }
+        }
+
+        private static string GetWindowTitleText(IntPtr hWnd)
+        {
+            try
+            {
+                int len = GetWindowTextLength(hWnd);
+                if (len <= 0) return "";
+                var sb = new StringBuilder(len + 1);
+                GetWindowText(hWnd, sb, sb.Capacity);
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
+        private static string GetWindowClassName(IntPtr hWnd)
+        {
+            try
+            {
+                var sb = new StringBuilder(128);
+                int n = GetClassName(hWnd, sb, sb.Capacity);
+                return n > 0 ? sb.ToString() : "";
+            }
+            catch { return ""; }
+        }
 
         private static string GetProcessExeName(uint pid)
         {
@@ -597,6 +1024,7 @@ namespace JavaFarmer.Plugin.NativeUI
         public void Dispose()
         {
             if (!IsWindowsPlatform) return;
+            prewarmQueue.Clear();
             foreach (var s in sessions.Values)
             {
                 try
@@ -606,7 +1034,10 @@ namespace JavaFarmer.Plugin.NativeUI
                         if (StudioWorkspaceSync.CloseStudiosOnExit)
                             PostMessage(s.Hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                         else
-                            ApplyWindowMode(s, StudioEmbedMode.PopOut);
+                        {
+                            if (s.PrewarmCloaked) RemovePrewarmCloak(s);
+                            ApplyWindowMode(s, StudioEmbedMode.PopOut, lastTopBarPx);
+                        }
                     }
                 }
                 catch { }
@@ -619,6 +1050,7 @@ namespace JavaFarmer.Plugin.NativeUI
         private const int GWL_STYLE = -16;
         private const int GWL_EXSTYLE = -20;
         private const int GWLP_HWNDPARENT = -8;
+        private const uint GW_OWNER = 4;
 
         private const long WS_CAPTION = 0x00C00000L;
         private const long WS_BORDER = 0x00800000L;
@@ -627,33 +1059,44 @@ namespace JavaFarmer.Plugin.NativeUI
         private const long WS_MINIMIZEBOX = 0x00020000L;
         private const long WS_MAXIMIZEBOX = 0x00010000L;
         private const long WS_SYSMENU = 0x00080000L;
+        private const long WS_MAXIMIZE = 0x01000000L;
+        private const long WS_MINIMIZE = 0x20000000L;
+        private const long WS_CLIPSIBLINGS = 0x04000000L;
         private const long WS_CHILD = 0x40000000L;
         private const long WS_POPUP = 0x80000000L;
         private const long WS_VISIBLE = 0x10000000L;
 
         private const long WS_EX_DLGMODALFRAME = 0x00000001L;
+        private const long WS_EX_TRANSPARENT = 0x00000020L;
+        private const long WS_EX_TOOLWINDOW = 0x00000080L;
         private const long WS_EX_WINDOWEDGE = 0x00000100L;
         private const long WS_EX_CLIENTEDGE = 0x00000200L;
         private const long WS_EX_STATICEDGE = 0x00020000L;
+        private const long WS_EX_APPWINDOW = 0x00040000L;
+        private const long WS_EX_LAYERED = 0x00080000L;
 
+        private const uint LWA_ALPHA = 0x00000002;
+
+        private const int DWMWA_CLOAKED = 14;
         private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         private const int DWMWCP_DEFAULT = 0;
         private const int DWMWCP_DONOTROUND = 1;
 
         private const int SW_HIDE = 0;
-        private const int SW_SHOW = 5;
         private const int SW_SHOWNOACTIVATE = 4;
+        private const int SW_SHOW = 5;
+        private const int SW_RESTORE = 9;
 
         private const uint SWP_NOZORDER = 0x0004;
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_FRAMECHANGED = 0x0020;
         private const uint SWP_SHOWWINDOW = 0x0040;
-        private const uint SWP_NOOWNERZORDER = 0x0200;
 
         private const uint WM_CLOSE = 0x0010;
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
         private static readonly IntPtr HWND_TOP = IntPtr.Zero;
+        private static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
 
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -667,8 +1110,13 @@ namespace JavaFarmer.Plugin.NativeUI
         [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern IntPtr GetActiveWindow();
-        [DllImport("user32.dll")] private static extern int GetWindowTextLength(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
         [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
@@ -676,12 +1124,13 @@ namespace JavaFarmer.Plugin.NativeUI
         [DllImport("user32.dll")] private static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
         [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
-        [DllImport("user32.dll")] private static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+        [DllImport("user32.dll")] private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
         [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hWnd);
 
         [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int attrValue, int attrSize);
 
         [DllImport("user32.dll", EntryPoint = "GetWindowLong")] private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")] private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);

@@ -278,8 +278,85 @@ namespace JavaFarmer.Plugin.NativeUI
             catch { return false; }
         }
 
+        /// <summary>
+        /// Ensures portable VS Code's User/settings.json disables session restoration, welcome tabs,
+        /// workspace trust modals, and close prompts so it always embeds cleanly inside the game screen.
+        /// </summary>
+        public static void EnsureVsCodeUserSettings(string userDataDir)
+        {
+            if (string.IsNullOrWhiteSpace(userDataDir)) return;
+            try
+            {
+                string userDir = Path.Combine(userDataDir, "User");
+                Directory.CreateDirectory(userDir);
+                string settingsPath = Path.Combine(userDir, "settings.json");
+                string existing = File.Exists(settingsPath) ? File.ReadAllText(settingsPath) : "";
+                string merged = MergeVsCodeUserSettingsJson(existing);
+                if (!string.Equals(existing, merged, StringComparison.Ordinal))
+                    File.WriteAllText(settingsPath, merged, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        public static string MergeVsCodeUserSettingsJson(string existingJson)
+        {
+            var required = new (string Key, string ValueLiteral)[]
+            {
+                ("window.restoreWindows", "\"none\""),
+                ("window.newWindowDimensions", "\"default\""),
+                ("workbench.startupEditor", "\"none\""),
+                ("window.confirmBeforeClose", "\"never\""),
+                ("window.titleBarStyle", "\"custom\""),
+                ("security.workspace.trust.enabled", "false"),
+                ("telemetry.telemetryLevel", "\"off\""),
+                ("update.mode", "\"none\"")
+            };
+
+            string trimmed = (existingJson ?? "").Trim();
+            if (string.IsNullOrEmpty(trimmed) || trimmed == "{}" || !trimmed.StartsWith("{") || !trimmed.EndsWith("}"))
+            {
+                var sb = new StringBuilder();
+                sb.AppendLine("{");
+                for (int i = 0; i < required.Length; i++)
+                {
+                    sb.Append("  \"").Append(required[i].Key).Append("\": ").Append(required[i].ValueLiteral);
+                    sb.AppendLine(i + 1 < required.Length ? "," : "");
+                }
+                sb.AppendLine("}");
+                return sb.ToString();
+            }
+
+            string body = trimmed.Substring(1, trimmed.Length - 2).TrimEnd();
+            var toAppend = new List<string>();
+            foreach (var item in required)
+            {
+                if (body.IndexOf("\"" + item.Key + "\"", StringComparison.OrdinalIgnoreCase) < 0)
+                    toAppend.Add("  \"" + item.Key + "\": " + item.ValueLiteral);
+            }
+
+            if (toAppend.Count == 0) return existingJson;
+
+            var merged = new StringBuilder();
+            merged.AppendLine("{");
+            if (!string.IsNullOrWhiteSpace(body))
+            {
+                merged.Append(body);
+                if (!body.EndsWith(",")) merged.Append(',');
+                merged.AppendLine();
+            }
+            for (int i = 0; i < toAppend.Count; i++)
+            {
+                merged.Append(toAppend[i]);
+                merged.AppendLine(i + 1 < toAppend.Count ? "," : "");
+            }
+            merged.AppendLine("}");
+            return merged.ToString();
+        }
+
         private static void EnsureVsCodeWorkspaceFiles(string saveDir)
         {
+            EnsureVsCodeUserSettings(GetVsCodeUserDataDir());
+
             string vscodeDir = Path.Combine(saveDir, ".vscode");
             Directory.CreateDirectory(vscodeDir);
 

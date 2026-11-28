@@ -494,7 +494,7 @@ namespace JavaFarmer.Plugin.Sql
                 {
                     if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long lv))
                         values[i] = lv;
-                    else if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double dv))
+                    else if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double dv) && !double.IsNaN(dv) && !double.IsInfinity(dv))
                         values[i] = (long)Math.Round(dv);
                     else if (raw.Equals("true", StringComparison.OrdinalIgnoreCase))
                         values[i] = 1L;
@@ -505,7 +505,7 @@ namespace JavaFarmer.Plugin.Sql
                 }
                 else if (colType.Equals("REAL", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double dv))
+                    if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double dv) && !double.IsNaN(dv) && !double.IsInfinity(dv))
                         values[i] = dv;
                     else
                         values[i] = raw;

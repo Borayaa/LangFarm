@@ -59,6 +59,7 @@ fi
 [[ -f "$ROOT/README.md" ]] && cp "$ROOT/README.md" "$PLUGIN_DIR/README.md"
 [[ -f "$ROOT/scripts/setup-studios.ps1" ]] && cp "$ROOT/scripts/setup-studios.ps1" "$PLUGIN_DIR/setup-studios.ps1"
 [[ -f "$ROOT/scripts/setup-studios.sh" ]] && cp "$ROOT/scripts/setup-studios.sh" "$PLUGIN_DIR/setup-studios.sh"
+[[ -f "$ROOT/scripts/prewarm-studios-ram.ps1" ]] && cp "$ROOT/scripts/prewarm-studios-ram.ps1" "$PLUGIN_DIR/prewarm-studios-ram.ps1"
 
 ZIP="$DIST_ROOT/JavaFarmer-$VERSION.zip"
 rm -f "$ZIP"

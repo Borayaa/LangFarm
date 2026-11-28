@@ -98,6 +98,7 @@ echo "==> Installing BepInEx + JavaFarmer into the staged copy"
 PLUGIN_STAGE="$STAGE/BepInEx/plugins/JavaFarmer"
 [[ -f "$ROOT/scripts/setup-studios.ps1" ]] && cp "$ROOT/scripts/setup-studios.ps1" "$PLUGIN_STAGE/setup-studios.ps1"
 [[ -f "$ROOT/scripts/setup-studios.sh" ]] && cp "$ROOT/scripts/setup-studios.sh" "$PLUGIN_STAGE/setup-studios.sh"
+[[ -f "$ROOT/scripts/prewarm-studios-ram.ps1" ]] && cp "$ROOT/scripts/prewarm-studios-ram.ps1" "$PLUGIN_STAGE/prewarm-studios-ram.ps1"
 
 if [[ $BUNDLE_STUDIOS -eq 1 ]]; then
   echo "==> Embedding portable studios (VS Code + 13 ext, RStudio + R + tidyverse, Beekeeper Studio) into single .exe stage"

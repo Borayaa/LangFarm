@@ -494,6 +494,122 @@ namespace JavaFarmer.Plugin.NativeUI
             return cb;
         }
 
+        /// <summary>
+        /// Replaces the text label inside a cloned native game button with a crisp centered logo Sprite,
+        /// preserving hover/click/tooltip behavior identically to vanilla HUD buttons.
+        /// </summary>
+        public static void ApplyButtonLogo(ColoredButton cb, Sprite logo, float padding = 7f)
+        {
+            if (cb == null || logo == null) return;
+
+            var tmp = GetNameText(cb) ?? cb.GetComponentInChildren<TextMeshProUGUI>(true);
+            if (tmp != null)
+            {
+                tmp.text = "";
+                tmp.gameObject.SetActive(false);
+            }
+
+            var panel = GetButtonPanel(cb);
+            var host = panel != null ? panel.transform : cb.transform;
+
+            var existing = host.Find("JavaFarmer_LogoIcon");
+            GameObject iconGo = existing != null
+                ? existing.gameObject
+                : new GameObject("JavaFarmer_LogoIcon", typeof(RectTransform), typeof(Image));
+            if (existing == null)
+                iconGo.transform.SetParent(host, false);
+
+            StretchFill((RectTransform)iconGo.transform, padding, padding, padding, padding);
+            var img = iconGo.GetComponent<Image>();
+            img.sprite = logo;
+            img.preserveAspect = true;
+            img.color = Color.white;
+            img.raycastTarget = false;
+            iconGo.SetActive(true);
+        }
+
+        /// <summary>
+        /// Builds a crisp, fixed-height native uGUI top-bar button with an optional 18x18 logo icon.
+        /// Never inherits OptionMenu prefab layout stretching so the 36px top bar stays razor-sharp.
+        /// </summary>
+        public static ColoredButton CreateTopBarButton(Transform parent, string label, Sprite icon, string tooltip, Action onClick, float width, float height = 26f, Color? tint = null)
+        {
+            var go = new GameObject("TopBtn_" + SanitizeName(label), typeof(RectTransform), typeof(Image), typeof(Button), typeof(ColoredButton), typeof(TooltipAccessor));
+            go.transform.SetParent(parent, false);
+
+            var img = go.GetComponent<Image>();
+            img.color = tint ?? DefaultButtonColor;
+            img.raycastTarget = true;
+
+            var btn = go.GetComponent<Button>();
+            btn.targetGraphic = img;
+            btn.interactable = true;
+            if (onClick != null) btn.onClick.AddListener(() => onClick());
+
+            var hlg = go.AddComponent<HorizontalLayoutGroup>();
+            hlg.spacing = 6f;
+            hlg.padding = new RectOffset(8, 8, 2, 2);
+            hlg.childControlWidth = false;
+            hlg.childControlHeight = false;
+            hlg.childForceExpandWidth = false;
+            hlg.childForceExpandHeight = false;
+            hlg.childAlignment = TextAnchor.MiddleCenter;
+
+            if (icon != null)
+            {
+                var iconGo = new GameObject("Icon", typeof(RectTransform), typeof(Image));
+                iconGo.transform.SetParent(go.transform, false);
+                var iconRt = (RectTransform)iconGo.transform;
+                iconRt.sizeDelta = new Vector2(18f, 18f);
+                var iconImg = iconGo.GetComponent<Image>();
+                iconImg.sprite = icon;
+                iconImg.preserveAspect = true;
+                iconImg.color = Color.white;
+                iconImg.raycastTarget = false;
+            }
+
+            var txtGo = new GameObject("Text", typeof(RectTransform), typeof(TextMeshProUGUI));
+            txtGo.transform.SetParent(go.transform, false);
+            var txtRt = (RectTransform)txtGo.transform;
+            float textWidth = icon != null ? Mathf.Max(28f, width - 38f) : Mathf.Max(28f, width - 16f);
+            txtRt.sizeDelta = new Vector2(textWidth, height - 4f);
+            var tmp = txtGo.GetComponent<TextMeshProUGUI>();
+            if (GetUiFont() != null) tmp.font = GetUiFont();
+            tmp.text = label ?? "";
+            tmp.fontSize = 12.5f;
+            tmp.fontStyle = FontStyles.Bold;
+            tmp.color = TextPrimary;
+            tmp.alignment = icon != null ? TextAlignmentOptions.MidlineLeft : TextAlignmentOptions.Center;
+            tmp.enableWordWrapping = false;
+            tmp.overflowMode = TextOverflowModes.Ellipsis;
+            tmp.raycastTarget = false;
+
+            var cb = go.GetComponent<ColoredButton>();
+            fButtonPanel?.SetValue(cb, img);
+            fButton?.SetValue(cb, btn);
+            fNameText?.SetValue(cb, tmp);
+            fTooltipPos?.SetValue(cb, go.transform);
+            fTooltipAnchor?.SetValue(cb, TooltipInfo.Anchor.Auto);
+            fNormalColor?.SetValue(cb, tint ?? DefaultButtonColor);
+            fDisabledColor?.SetValue(cb, DisabledButtonColor);
+            fRunningColor?.SetValue(cb, AccentGreen);
+            EnsureTooltipWired(go, cb, img, tooltip);
+            cb.hovered = false;
+            cb.pressed = false;
+            cb.State = ColoredButton.ButtonState.normal;
+            cb.UpdateColor();
+
+            var le = go.AddComponent<LayoutElement>();
+            le.minWidth = width;
+            le.preferredWidth = width;
+            le.flexibleWidth = 0f;
+            le.minHeight = height;
+            le.preferredHeight = height;
+            le.flexibleHeight = 0f;
+
+            return cb;
+        }
+
         public static GameObject CreatePanel(Transform parent, string name, Color bgColor)
         {
             var go = new GameObject(name, typeof(RectTransform), typeof(Image));

@@ -19,7 +19,10 @@ namespace JavaFarmer.Plugin
     {
         public const string Guid = "javafarmer.plugin";
         public const string Name = "JavaFarmer";
-        public const string Version = "0.1.0";
+        public const string Version = "0.2.0";
+        public const string BuildStamp = "2026.11.28-instant-logos";
+        public static string FullVersionLabel => "v" + Version + " (" + BuildStamp + ")";
+        public static string InstalledDllTimestamp { get; private set; } = "";
 
         private ConfigEntry<bool> enabledConfig;
         private ConfigEntry<bool> contentForAllLanguages;
@@ -58,6 +61,12 @@ namespace JavaFarmer.Plugin
             try
             {
                 string dir = Path.GetDirectoryName(Info.Location) ?? ".";
+                try
+                {
+                    if (!string.IsNullOrEmpty(Info.Location) && File.Exists(Info.Location))
+                        InstalledDllTimestamp = File.GetLastWriteTime(Info.Location).ToString("yyyy-MM-dd HH:mm");
+                }
+                catch { }
                 GamePatches.Content = new ContentStore(Path.Combine(dir, "content"));
                 GamePatches.ContentForAllLanguages = contentForAllLanguages.Value;
                 if (!GamePatches.Content.Exists)
@@ -122,7 +131,7 @@ namespace JavaFarmer.Plugin
                 NativeStudioHost.EnsureCreated();
                 NativeStudioHost.ConfigureEmbedMode(embedModeCfg.Value);
                 InfoLanguagePicker.EnsureCreated();
-                Logger.LogInfo("Native Studio HUD ready: ++ (VS Code), R (RStudio + tidyverse), SQL (Beekeeper Studio), and Info Language button beside Back.");
+                Logger.LogInfo("Native Studio HUD " + FullVersionLabel + " ready: VS Code, RStudio + tidyverse, Beekeeper Studio logo buttons + OS RAM pre-loader.");
             }
             catch (Exception e)
             {

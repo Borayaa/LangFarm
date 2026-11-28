@@ -324,8 +324,24 @@ func BuildZip(w io.Writer, stage string, opt BuildOptions) (*Manifest, error) {
 
 		if !d.Type().IsRegular() {
 			if d.Type()&fs.ModeSymlink != 0 && inStudios {
-				// Dereference valid regular-file symlinks inside bundled studio packages; skip dangling/dir links
-				fi, serr := os.Stat(p)
+				// Dereference valid regular-file symlinks strictly confined within stage; skip dangling/external/dir links
+				resolved, rerr := filepath.EvalSymlinks(p)
+				if rerr != nil {
+					return nil
+				}
+				stageAbs, serr1 := filepath.Abs(stage)
+				if serr1 != nil {
+					return nil
+				}
+				stageReal, serr2 := filepath.EvalSymlinks(stageAbs)
+				if serr2 != nil {
+					stageReal = stageAbs
+				}
+				relResolved, relErr := filepath.Rel(stageReal, resolved)
+				if relErr != nil || relResolved == ".." || strings.HasPrefix(relResolved, ".."+string(os.PathSeparator)) {
+					return nil
+				}
+				fi, serr := os.Stat(resolved)
 				if serr != nil || !fi.Mode().IsRegular() {
 					return nil
 				}

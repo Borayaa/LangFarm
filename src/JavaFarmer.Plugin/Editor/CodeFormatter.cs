@@ -38,6 +38,8 @@ namespace JavaFarmer.Plugin.Editor
             string[] lines = code.Replace("\r\n", "\n").Split('\n');
             var sb = new StringBuilder(code.Length + 32);
             int depth = 0;
+            bool inBlockComment = false;
+            bool supportsBlockComments = lineComment == "//";
 
             for (int i = 0; i < lines.Length; i++)
             {
@@ -48,8 +50,8 @@ namespace JavaFarmer.Plugin.Editor
                     continue;
                 }
 
-                bool startsWithClose = trimmed[0] == '}' || trimmed[0] == ')' || trimmed[0] == ']';
-                if (startsWithClose) depth = Math.Max(0, depth - 1);
+                bool startsWithCloseBrace = !inBlockComment && trimmed[0] == '}';
+                if (startsWithCloseBrace) depth = Math.Max(0, depth - 1);
 
                 for (int d = 0; d < depth; d++) sb.Append(indentUnit);
                 sb.Append(trimmed);
@@ -61,9 +63,25 @@ namespace JavaFarmer.Plugin.Editor
                 for (int c = 0; c < trimmed.Length; c++)
                 {
                     char ch = trimmed[c];
+                    if (inBlockComment)
+                    {
+                        if (ch == '*' && c + 1 < trimmed.Length && trimmed[c + 1] == '/')
+                        {
+                            inBlockComment = false;
+                            c++;
+                        }
+                        continue;
+                    }
                     if (inStr)
                     {
-                        if (ch == quote && (c == 0 || trimmed[c - 1] != '\\')) inStr = false;
+                        if (ch == '\\') { c++; continue; }
+                        if (ch == quote) inStr = false;
+                        continue;
+                    }
+                    if (supportsBlockComments && ch == '/' && c + 1 < trimmed.Length && trimmed[c + 1] == '*')
+                    {
+                        inBlockComment = true;
+                        c++;
                         continue;
                     }
                     if (ch == '"' || ch == '\'') { inStr = true; quote = ch; continue; }
@@ -74,7 +92,7 @@ namespace JavaFarmer.Plugin.Editor
                 }
 
                 int net = opens - closes;
-                if (startsWithClose && trimmed[0] == '}') net++;
+                if (startsWithCloseBrace) net++;
                 depth = Math.Max(0, depth + net);
             }
 
@@ -86,29 +104,34 @@ namespace JavaFarmer.Plugin.Editor
             string[] rawLines = code.Replace("\r\n", "\n").Split('\n');
             var outLines = new List<string>(rawLines.Length);
             int parenDepth = 0;
+            bool inBlockComment = false;
 
             foreach (var raw in rawLines)
             {
                 string t = raw.Trim();
                 if (t.Length == 0) { outLines.Add(""); continue; }
-                if (t.StartsWith("--", StringComparison.Ordinal))
+                if (!inBlockComment && t.StartsWith("--", StringComparison.Ordinal))
                 {
                     outLines.Add(new string(' ', parenDepth * 2) + t);
                     continue;
                 }
 
-                // Uppercase leading SQL major clause keyword cleanly
-                foreach (var kw in SqlMajorClauses)
+                if (!inBlockComment)
                 {
-                    if (t.StartsWith(kw + " ", StringComparison.OrdinalIgnoreCase) ||
-                        t.Equals(kw, StringComparison.OrdinalIgnoreCase))
+                    // Uppercase leading SQL major clause keyword cleanly
+                    foreach (var kw in SqlMajorClauses)
                     {
-                        t = kw + t.Substring(kw.Length);
-                        break;
+                        if (t.StartsWith(kw + " ", StringComparison.OrdinalIgnoreCase) ||
+                            t.Equals(kw, StringComparison.OrdinalIgnoreCase))
+                        {
+                            t = kw + t.Substring(kw.Length);
+                            break;
+                        }
                     }
                 }
 
-                if (t[0] == ')') parenDepth = Math.Max(0, parenDepth - 1);
+                bool startsWithClose = !inBlockComment && t[0] == ')';
+                if (startsWithClose) parenDepth = Math.Max(0, parenDepth - 1);
                 outLines.Add(new string(' ', parenDepth * 2) + t);
 
                 bool inStr = false;
@@ -116,14 +139,37 @@ namespace JavaFarmer.Plugin.Editor
                 for (int i = 0; i < t.Length; i++)
                 {
                     char c = t[i];
-                    if (c == '\'') inStr = !inStr;
-                    if (inStr) continue;
+                    if (inBlockComment)
+                    {
+                        if (c == '*' && i + 1 < t.Length && t[i + 1] == '/')
+                        {
+                            inBlockComment = false;
+                            i++;
+                        }
+                        continue;
+                    }
+                    if (inStr)
+                    {
+                        if (c == '\'')
+                        {
+                            if (i + 1 < t.Length && t[i + 1] == '\'') { i++; continue; }
+                            inStr = false;
+                        }
+                        continue;
+                    }
+                    if (c == '/' && i + 1 < t.Length && t[i + 1] == '*')
+                    {
+                        inBlockComment = true;
+                        i++;
+                        continue;
+                    }
+                    if (c == '\'') { inStr = true; continue; }
                     if (c == '-' && i + 1 < t.Length && t[i + 1] == '-') break;
                     if (c == '(') opens++;
                     else if (c == ')') closes++;
                 }
                 int net = opens - closes;
-                if (t[0] == ')') net++;
+                if (startsWithClose) net++;
                 parenDepth = Math.Max(0, parenDepth + net);
             }
 

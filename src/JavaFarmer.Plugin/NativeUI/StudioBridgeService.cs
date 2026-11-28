@@ -234,12 +234,13 @@ namespace JavaFarmer.Plugin.NativeUI
                     return false;
                 }
 
-                // Reload latest text from disk if VS Code just saved it
+                // Reload latest text from disk if VS Code just saved it (confined strictly to saveDir)
                 try
                 {
+                    string saveDir = StudioWorkspaceSync.GetActiveSaveDirectory();
                     string ext = FileLanguages.ExtensionOf(target.fileName);
-                    string diskPath = Path.Combine(StudioWorkspaceSync.GetActiveSaveDirectory(), target.fileName + ext);
-                    if (File.Exists(diskPath) && target.CodeInput != null)
+                    string diskPath = Path.Combine(saveDir, target.fileName + ext);
+                    if (IsPathWithinDirectory(diskPath, saveDir) && File.Exists(diskPath) && target.CodeInput != null)
                         target.CodeInput.text = File.ReadAllText(diskPath).Replace("\r\n", "\n");
                 }
                 catch { }
@@ -371,9 +372,15 @@ namespace JavaFarmer.Plugin.NativeUI
                             };
                             string rLib = StudioWorkspaceSync.GetBundledRLibraryDir();
                             if (!string.IsNullOrEmpty(rLib)) psi.EnvironmentVariables["R_LIBS_USER"] = rLib;
+                            string rHome = StudioWorkspaceSync.GetBundledRHomeDir();
+                            if (!string.IsNullOrEmpty(rHome)) psi.EnvironmentVariables["R_HOME"] = rHome;
                             using (var proc = System.Diagnostics.Process.Start(psi))
                             {
-                                proc?.WaitForExit(6000);
+                                if (proc != null && !proc.WaitForExit(6000))
+                                {
+                                    try { proc.Kill(); } catch { }
+                                    Log.Warn("[StudioBridge] Timed out running R script: " + Path.GetFileName(rf));
+                                }
                             }
                         }
                         catch { }
@@ -448,9 +455,8 @@ namespace JavaFarmer.Plugin.NativeUI
                     {
                         lastWritebackJsonUtc = mtime;
                         string raw = File.ReadAllText(jsonPath);
-                        foreach (Match obj in Regex.Matches(raw, @"\{([^{}]+)\}"))
+                        foreach (string block in ExtractTopLevelJsonObjects(raw))
                         {
-                            string block = obj.Groups[1].Value;
                             string ch = ExtractJsonString(block, "channel");
                             string key = ExtractJsonString(block, "key");
                             string val = ExtractJsonString(block, "value");
@@ -464,7 +470,7 @@ namespace JavaFarmer.Plugin.NativeUI
                     }
                 }
 
-                // 2. CSV writeback: channel,key,value,source
+                // 2. CSV writeback: channel,key,value,source (RFC-4180 quoted CSV support)
                 string csvPath = Path.Combine(dir, "polyglot_writeback.csv");
                 if (File.Exists(csvPath))
                 {
@@ -475,12 +481,13 @@ namespace JavaFarmer.Plugin.NativeUI
                         var lines = File.ReadAllLines(csvPath);
                         for (int i = 1; i < lines.Length; i++)
                         {
-                            var parts = lines[i].Split(',');
-                            if (parts.Length < 3) continue;
-                            string ch = parts[0].Trim().Trim('"');
-                            string key = parts[1].Trim().Trim('"');
-                            string val = parts[2].Trim().Trim('"');
-                            string src = parts.Length >= 4 ? parts[3].Trim().Trim('"') : "beekeeper";
+                            if (string.IsNullOrWhiteSpace(lines[i])) continue;
+                            var parts = ParseCsvLine(lines[i]);
+                            if (parts.Count < 3) continue;
+                            string ch = parts[0].Trim();
+                            string key = parts[1].Trim();
+                            string val = parts[2].Trim();
+                            string src = parts.Count >= 4 && !string.IsNullOrWhiteSpace(parts[3]) ? parts[3].Trim() : "beekeeper";
                             if (!string.IsNullOrEmpty(key))
                                 FarmSqliteEngine.Instance.PublishPolyglot(ch, key, val, src);
                         }
@@ -571,12 +578,154 @@ namespace JavaFarmer.Plugin.NativeUI
 
         // ------------------------------------------------------------------ Helpers
 
-        private static string ExtractJsonString(string json, string key)
+        public static bool IsPathWithinDirectory(string candidatePath, string rootDir)
+        {
+            if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(rootDir)) return false;
+            try
+            {
+                string fullRoot = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                    + Path.DirectorySeparatorChar;
+                string fullCandidate = Path.GetFullPath(candidatePath);
+                return fullCandidate.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static List<string> ParseCsvLine(string line)
+        {
+            var fields = new List<string>();
+            if (line == null) return fields;
+            var cur = new StringBuilder();
+            bool inQuotes = false;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (inQuotes)
+                {
+                    if (c == '"')
+                    {
+                        if (i + 1 < line.Length && line[i + 1] == '"')
+                        {
+                            cur.Append('"');
+                            i++;
+                        }
+                        else
+                        {
+                            inQuotes = false;
+                        }
+                    }
+                    else
+                    {
+                        cur.Append(c);
+                    }
+                }
+                else
+                {
+                    if (c == '"')
+                    {
+                        inQuotes = true;
+                    }
+                    else if (c == ',')
+                    {
+                        fields.Add(cur.ToString());
+                        cur.Clear();
+                    }
+                    else
+                    {
+                        cur.Append(c);
+                    }
+                }
+            }
+            fields.Add(cur.ToString());
+            return fields;
+        }
+
+        public static List<string> ExtractTopLevelJsonObjects(string raw)
+        {
+            var objects = new List<string>();
+            if (string.IsNullOrEmpty(raw)) return objects;
+            bool inStr = false;
+            int depth = 0;
+            int start = -1;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (inStr)
+                {
+                    if (c == '\\') { i++; continue; }
+                    if (c == '"') inStr = false;
+                    continue;
+                }
+                if (c == '"') { inStr = true; continue; }
+                if (c == '{')
+                {
+                    if (depth == 0) start = i;
+                    depth++;
+                }
+                else if (c == '}')
+                {
+                    if (depth > 0)
+                    {
+                        depth--;
+                        if (depth == 0 && start >= 0)
+                        {
+                            objects.Add(raw.Substring(start + 1, i - start - 1));
+                            start = -1;
+                        }
+                    }
+                }
+            }
+            return objects;
+        }
+
+        public static string ExtractJsonString(string json, string key)
         {
             var m = Regex.Match(json ?? "", "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
-            if (m.Success) return m.Groups[1].Value.Replace("\\\"", "\"").Replace("\\\\", "\\");
+            if (m.Success) return UnescapeJsonString(m.Groups[1].Value);
             var numMatch = Regex.Match(json ?? "", "\"" + Regex.Escape(key) + "\"\\s*:\\s*([-0-9.]+)");
             return numMatch.Success ? numMatch.Groups[1].Value : "";
+        }
+
+        public static string UnescapeJsonString(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\\' && i + 1 < s.Length)
+                {
+                    char next = s[++i];
+                    switch (next)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (i + 4 < s.Length && int.TryParse(s.Substring(i + 1, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int code))
+                            {
+                                sb.Append((char)code);
+                                i += 4;
+                            }
+                            else sb.Append("\\u");
+                            break;
+                        default: sb.Append(next); break;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
         }
 
         private static string CleanRichText(string s)

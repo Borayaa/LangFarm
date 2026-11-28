@@ -17,14 +17,24 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
 
 UA = "JavaFarmer-Offline-Bundler/1.0"
+
+VSCODE_DOWNLOAD_URL = "https://code.visualstudio.com/sha/download?build=stable&os=win32-x64-archive"
+MARKETPLACE_API_URL = "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery"
+MARKETPLACE_VSPKG_BASE = "https://marketplace.visualstudio.com/_apis/public/gallery/publishers"
+POSIT_RSTUDIO_PAGE_URL = "https://posit.co/download/rstudio-desktop/"
+CRAN_WIN_BASE_URL = "https://cran.r-project.org/bin/windows/base/"
+CRAN_CONTRIB_ROOT_URL = "https://cloud.r-project.org/bin/windows/contrib"
+BEEKEEPER_LATEST_API_URL = "https://api.github.com/repos/beekeeper-studio/beekeeper-studio/releases/latest"
 
 VSCODE_EXTENSIONS = [
     ("ms-python", "python"),
@@ -55,7 +65,15 @@ def emit_progress(pct: float, step: str) -> None:
     print(f"@@PROGRESS|{pct:.0f}|{step}", flush=True)
 
 
+def validate_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported or invalid URL: {url}")
+    return url
+
+
 def http_get_bytes(url: str, headers: dict | None = None, timeout: int = 120) -> bytes:
+    validate_http_url(url)
     req_headers = {"User-Agent": UA}
     if headers:
         req_headers.update(headers)
@@ -65,6 +83,7 @@ def http_get_bytes(url: str, headers: dict | None = None, timeout: int = 120) ->
 
 
 def download_file(url: str, dst: Path, label: str, pct_start: float, pct_end: float) -> None:
+    validate_http_url(url)
     dst.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=300) as resp:
@@ -86,10 +105,61 @@ def download_file(url: str, dst: Path, label: str, pct_start: float, pct_end: fl
                         emit_progress(cur, f"{label} ({done / 1e6:.1f}/{total / 1e6:.1f} MB)")
 
 
-def extract_zip(zip_path: Path, dest_dir: Path) -> None:
+def _is_zip_symlink(member: zipfile.ZipInfo) -> bool:
+    mode = member.external_attr >> 16
+    return stat.S_ISLNK(mode)
+
+
+def _safe_target_path(dest_root: Path, rel_name: str) -> Path | None:
+    if not rel_name or "\x00" in rel_name:
+        return None
+    normalized = rel_name.replace("\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        return None
+    parts = [p for p in normalized.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    candidate = (dest_root / Path(*parts)).resolve()
+    try:
+        candidate.relative_to(dest_root)
+    except ValueError:
+        return None
+    return candidate
+
+
+def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path, strip_prefix: str = "") -> int:
     dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
+    extracted = 0
+    for member in zf.infolist():
+        if member.is_dir() or _is_zip_symlink(member):
+            continue
+        name = member.filename
+        if strip_prefix:
+            if not name.startswith(strip_prefix):
+                continue
+            name = name[len(strip_prefix):]
+        out_path = _safe_target_path(dest_root, name)
+        if out_path is None:
+            continue
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(member) as src_f, open(out_path, "wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f)
+        extracted += 1
+    return extracted
+
+
+def extract_zip(zip_path: Path, dest_dir: Path) -> int:
     with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(dest_dir)
+        return safe_extract_zip(zf, dest_dir)
+
+
+def extract_extension_version(folder_name: str, pub: str, name: str) -> str:
+    prefix = f"{pub.lower()}.{name.lower()}-"
+    lower = folder_name.lower()
+    if lower.startswith(prefix) and len(folder_name) > len(prefix):
+        return folder_name[len(prefix):]
+    return "latest"
 
 
 def fetch_vscode(studios: Path) -> None:
@@ -101,13 +171,7 @@ def fetch_vscode(studios: Path) -> None:
     emit_progress(2, "Downloading portable Visual Studio Code (Windows x64)...")
     tmp = studios / ".tmp-vscode.zip"
     try:
-        download_file(
-            "https://code.visualstudio.com/sha/download?build=stable&os=win32-x64-archive",
-            tmp,
-            "Downloading VS Code",
-            2,
-            15,
-        )
+        download_file(VSCODE_DOWNLOAD_URL, tmp, "Downloading VS Code", 2, 15)
         emit_progress(16, "Extracting portable Visual Studio Code...")
         extract_zip(tmp, vscode_dir)
     finally:
@@ -118,7 +182,7 @@ def fetch_vscode(studios: Path) -> None:
 
 
 def query_marketplace_vsix(publisher: str, name: str) -> tuple[str, str]:
-    api_url = "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery"
+    validate_http_url(MARKETPLACE_API_URL)
     payload = json.dumps({
         "filters": [{
             "criteria": [{"filterType": 7, "value": f"{publisher}.{name}"}],
@@ -129,7 +193,7 @@ def query_marketplace_vsix(publisher: str, name: str) -> tuple[str, str]:
         "flags": 0x1 | 0x2 | 0x10 | 0x200,
     }).encode("utf-8")
     req = urllib.request.Request(
-        api_url,
+        MARKETPLACE_API_URL,
         data=payload,
         headers={
             "User-Agent": UA,
@@ -144,31 +208,21 @@ def query_marketplace_vsix(publisher: str, name: str) -> tuple[str, str]:
     if not exts:
         raise RuntimeError(f"Extension {publisher}.{name} not found in VS Code Marketplace")
     versions = exts[0].get("versions", [])
-    # Prefer win32-x64 target build if available, else universal build
-    chosen = None
-    for v in versions:
-        tp = v.get("targetPlatform")
-        if tp == "win32-x64":
-            chosen = v
-            break
+    if not versions:
+        raise RuntimeError(f"Extension {publisher}.{name} has no published versions")
+    chosen = next((v for v in versions if v.get("targetPlatform") == "win32-x64"), None)
     if chosen is None:
-        for v in versions:
-            if not v.get("targetPlatform"):
-                chosen = v
-                break
+        chosen = next((v for v in versions if not v.get("targetPlatform")), None)
     if chosen is None:
         chosen = versions[0]
     ver = chosen["version"]
-    vsix_url = None
-    for f in chosen.get("files", []):
-        if f.get("assetType") == "Microsoft.VisualStudio.Services.VSIXPackage":
-            vsix_url = f.get("source")
-            break
+    vsix_url = next(
+        (f.get("source") for f in chosen.get("files", [])
+         if f.get("assetType") == "Microsoft.VisualStudio.Services.VSIXPackage"),
+        None,
+    )
     if not vsix_url:
-        vsix_url = (
-            f"https://marketplace.visualstudio.com/_apis/public/gallery/publishers/"
-            f"{publisher}/vsextensions/{name}/{ver}/vspackage"
-        )
+        vsix_url = f"{MARKETPLACE_VSPKG_BASE}/{publisher}/vsextensions/{name}/{ver}/vspackage"
     return ver, vsix_url
 
 
@@ -179,12 +233,12 @@ def fetch_vscode_extensions(studios: Path) -> None:
     total = len(VSCODE_EXTENSIONS)
 
     for idx, (pub, name) in enumerate(VSCODE_EXTENSIONS):
-        pct = 19 + (idx / total) * 23
+        pct = 19 + (idx / max(1, total)) * 23
         ext_id = f"{pub}.{name}"
         existing = list(ext_dir.glob(f"{pub.lower()}.{name.lower()}-*")) + list(ext_dir.glob(f"{pub}.{name}-*"))
         if existing and (existing[0] / "package.json").exists():
             folder = existing[0]
-            ver = folder.name.split("-", 1)[-1] if "-" in folder.name else "latest"
+            ver = extract_extension_version(folder.name, pub, name)
             emit_progress(pct, f"Extension {idx + 1}/{total} ready: {ext_id}")
         else:
             emit_progress(pct, f"Downloading VS Code extension {idx + 1}/{total}: {ext_id}")
@@ -196,18 +250,8 @@ def fetch_vscode_extensions(studios: Path) -> None:
                 folder = ext_dir / f"{pub.lower()}.{name.lower()}-{ver}"
                 if folder.exists():
                     shutil.rmtree(folder)
-                folder.mkdir(parents=True, exist_ok=True)
                 with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                    for member in zf.infolist():
-                        if not member.filename.startswith("extension/") or member.is_dir():
-                            continue
-                        rel = member.filename[len("extension/"):]
-                        if not rel or ".." in Path(rel).parts:
-                            continue
-                        out_path = folder / rel
-                        out_path.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(member) as src_f, open(out_path, "wb") as dst_f:
-                            shutil.copyfileobj(src_f, dst_f)
+                    safe_extract_zip(zf, folder, strip_prefix="extension/")
             except Exception as exc:
                 print(f"warning: failed to fetch {ext_id}: {exc}", file=sys.stderr)
                 continue
@@ -233,8 +277,8 @@ def fetch_rstudio(studios: Path) -> None:
         emit_progress(62, "Portable RStudio Desktop already present")
         return
     emit_progress(45, "Resolving portable RStudio Desktop (Windows x64)...")
-    html = http_get_bytes("https://posit.co/download/rstudio-desktop/").decode("utf-8", errors="ignore")
-    m = re.search(r"https://download1\.rstudio\.org/electron/windows/RStudio-[0-9.\-]+\.zip", html)
+    html = http_get_bytes(POSIT_RSTUDIO_PAGE_URL).decode("utf-8", errors="ignore")
+    m = re.search(r"https?://[^\"'\s<>]+/RStudio-[0-9.\-]+\.zip", html)
     if not m:
         raise RuntimeError("Could not locate Posit RStudio Desktop portable Windows zip URL")
     tmp = studios / ".tmp-rstudio.zip"
@@ -242,7 +286,6 @@ def fetch_rstudio(studios: Path) -> None:
         download_file(m.group(0), tmp, "Downloading RStudio Desktop", 46, 59)
         emit_progress(60, "Extracting portable RStudio Desktop...")
         extract_zip(tmp, rs_dir)
-        # Flatten nested single folder if present
         subdirs = [d for d in rs_dir.iterdir() if d.is_dir()]
         if len(subdirs) == 1 and ((subdirs[0] / "rstudio.exe").exists() or (subdirs[0] / "bin" / "rstudio.exe").exists()):
             nested = subdirs[0]
@@ -256,7 +299,8 @@ def fetch_rstudio(studios: Path) -> None:
 
 def parse_cran_packages_index(text: str) -> dict[str, dict]:
     pkgs = {}
-    for block in text.strip().split("\n\n"):
+    normalized = text.replace("\r\n", "\n")
+    for block in re.split(r"\n{2,}", normalized.strip()):
         entry = {}
         cur_key = None
         for line in block.splitlines():
@@ -268,18 +312,38 @@ def parse_cran_packages_index(text: str) -> dict[str, dict]:
                 k, v = line.split(":", 1)
                 cur_key = k.strip()
                 entry[cur_key] = v.strip()
-        if "Package" in entry:
+        if "Package" in entry and entry["Package"]:
             pkgs[entry["Package"]] = entry
     return pkgs
 
 
 def parse_dep_names(field: str) -> list[str]:
     out = []
+    if not field:
+        return out
     for item in field.split(","):
-        name = re.sub(r"\(.*?\)", "", item).strip()
+        name = re.sub(r"\([^)]*\)", "", item).strip()
         if name and name not in BASE_R_PACKAGES:
             out.append(name)
     return out
+
+
+def resolve_cran_dependency_tree(index: dict[str, dict], roots: list[str] | None = None) -> list[str]:
+    needed = []
+    seen = set()
+    queue = list(roots if roots is not None else R_ROOT_PACKAGES)
+    while queue:
+        pkg = queue.pop(0)
+        if pkg in seen or pkg in BASE_R_PACKAGES or pkg not in index:
+            continue
+        seen.add(pkg)
+        needed.append(pkg)
+        meta = index[pkg]
+        for field in ("Depends", "Imports", "LinkingTo"):
+            for dep in parse_dep_names(meta.get(field, "")):
+                if dep not in seen:
+                    queue.append(dep)
+    return needed
 
 
 def fetch_portable_r_and_tidyverse(studios: Path) -> None:
@@ -287,9 +351,7 @@ def fetch_portable_r_and_tidyverse(studios: Path) -> None:
     r_lib = studios / "r-library"
     r_lib.mkdir(parents=True, exist_ok=True)
 
-    # 1. Resolve latest R version on CRAN Windows
-    cran_base = "https://cran.r-project.org/bin/windows/base/"
-    cran_html = http_get_bytes(cran_base).decode("utf-8", errors="ignore")
+    cran_html = http_get_bytes(CRAN_WIN_BASE_URL).decode("utf-8", errors="ignore")
     rm = re.search(r"R-([0-9]+)\.([0-9]+)\.([0-9]+)-win\.exe", cran_html)
     r_major_minor = f"{rm.group(1)}.{rm.group(2)}" if rm else "4.4"
 
@@ -297,9 +359,15 @@ def fetch_portable_r_and_tidyverse(studios: Path) -> None:
     if not has_r_exe and rm:
         r_installer = studios / f".tmp-{rm.group(0)}"
         try:
-            download_file(cran_base + rm.group(0), r_installer, f"Downloading R {rm.group(1)}.{rm.group(2)}.{rm.group(3)}", 63, 72)
+            download_file(
+                CRAN_WIN_BASE_URL.rstrip("/") + "/" + rm.group(0),
+                r_installer,
+                f"Downloading R {rm.group(1)}.{rm.group(2)}.{rm.group(3)}",
+                63,
+                72,
+            )
             emit_progress(73, "Unpacking portable R runtime...")
-            if os.name == "nt":
+            if sys.platform == "win32":
                 subprocess.run(
                     [str(r_installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER",
                      "/NOICONS", f"/DIR={r_dir}", '/TASKS=""'],
@@ -327,30 +395,15 @@ def fetch_portable_r_and_tidyverse(studios: Path) -> None:
             if r_installer.exists():
                 r_installer.unlink()
 
-    # 2. Download & unpack Windows binary CRAN packages for tidyverse + DBI + RSQLite + jsonlite + full dependencies
     if (r_lib / "tidyverse").exists() and (r_lib / "RSQLite").exists():
         emit_progress(86, "Offline R tidyverse + DBI + RSQLite + jsonlite library already present")
         return
 
-    contrib_base = f"https://cloud.r-project.org/bin/windows/contrib/{r_major_minor}"
+    contrib_base = f"{CRAN_CONTRIB_ROOT_URL.rstrip('/')}/{r_major_minor}"
     emit_progress(75, f"Fetching CRAN Windows binary index (R {r_major_minor}) for tidyverse...")
     idx_text = http_get_bytes(f"{contrib_base}/PACKAGES").decode("utf-8", errors="ignore")
     index = parse_cran_packages_index(idx_text)
-
-    needed = []
-    seen = set()
-    queue = list(R_ROOT_PACKAGES)
-    while queue:
-        pkg = queue.pop(0)
-        if pkg in seen or pkg in BASE_R_PACKAGES or pkg not in index:
-            continue
-        seen.add(pkg)
-        needed.append(pkg)
-        meta = index[pkg]
-        for field in ("Depends", "Imports", "LinkingTo"):
-            for dep in parse_dep_names(meta.get(field, "")):
-                if dep not in seen:
-                    queue.append(dep)
+    needed = resolve_cran_dependency_tree(index)
 
     for i, pkg in enumerate(needed):
         if (r_lib / pkg).exists():
@@ -362,7 +415,7 @@ def fetch_portable_r_and_tidyverse(studios: Path) -> None:
         try:
             raw = http_get_bytes(pkg_url, timeout=120)
             with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                zf.extractall(r_lib)
+                safe_extract_zip(zf, r_lib)
         except Exception as exc:
             print(f"warning: failed to download R package {pkg}: {exc}", file=sys.stderr)
 
@@ -374,9 +427,7 @@ def fetch_beekeeper(studios: Path) -> None:
         emit_progress(98, "Portable Beekeeper Studio already present")
         return
     emit_progress(88, "Resolving latest Beekeeper Studio portable Windows release...")
-    rel = json.loads(
-        http_get_bytes("https://api.github.com/repos/beekeeper-studio/beekeeper-studio/releases/latest").decode("utf-8")
-    )
+    rel = json.loads(http_get_bytes(BEEKEEPER_LATEST_API_URL).decode("utf-8"))
     assets = rel.get("assets", [])
     chosen = next((a for a in assets if re.search(r"portable.*\.exe$", a["name"], re.I)), None)
     if chosen is None:
@@ -387,10 +438,10 @@ def fetch_beekeeper(studios: Path) -> None:
     download_file(chosen["browser_download_url"], target, "Downloading Beekeeper Studio", 89, 98)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fetch all portable Windows studios for JavaFarmer single-.exe packaging.")
     ap.add_argument("--target", default="studios", help="Output studios/ directory")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     studios = Path(args.target).resolve()
     for sub in ("vscode", "vscode-data", "vscode-extensions", "rstudio", "rstudio-data", "r", "r-library", "beekeeper", "beekeeper-data"):
@@ -406,5 +457,5 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())

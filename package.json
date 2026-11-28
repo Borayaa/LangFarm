@@ -7,6 +7,10 @@
     "dev": "node server.mjs",
     "start": "node server.mjs",
     "build": "node --check server.mjs",
-    "lint": "node --check server.mjs"
+    "lint": "node --check server.mjs",
+    "test": "node --test tests/node/*.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-exclude=\"tests/**\" --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 tests/node/*.test.mjs",
+    "test:python": "python3 tests/python/test_bundler_and_sqlite.py",
+    "test:all": "npm run test:coverage && npm run test:python"
   }
 }

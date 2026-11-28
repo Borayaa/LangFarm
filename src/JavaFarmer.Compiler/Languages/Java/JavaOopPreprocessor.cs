@@ -299,28 +299,37 @@ namespace JavaFarmer.Compiler
             s = Regex.Replace(s, @"\bMath::abs\b", "__x -> Math.abs(__x)");
             s = Regex.Replace(s, @"\b([A-Za-z_]\w*)::([a-z_]\w*)\b", "__x -> $1.$2(__x)");
 
-            // --- Optional<T> lowering
+            // --- Optional<T> lowering (scoped strictly to declared Optional variables so List/String.isEmpty() is never broken!)
+            var optVars = new HashSet<string>(StringComparer.Ordinal);
+            foreach (Match m in Regex.Matches(s, @"\bOptional<[^>]+>\s+([A-Za-z_]\w*)\b"))
+                optVars.Add(m.Groups[1].Value);
+
             s = Regex.Replace(s, @"\bOptional<[^>]+>\s+", "Object ");
             s = Regex.Replace(s, @"\bOptional\.empty\s*\(\s*\)", "null");
-            s = Regex.Replace(s, @"\bOptional\.ofNullable\s*\(([^)]+)\)", "($1)");
-            s = Regex.Replace(s, @"\bOptional\.of\s*\(([^)]+)\)", "($1)");
-            s = Regex.Replace(s, @"\b([A-Za-z_]\w*)\.isPresent\s*\(\s*\)", "($1 != null)");
-            s = Regex.Replace(s, @"\b([A-Za-z_]\w*)\.isEmpty\s*\(\s*\)", "($1 == null)");
-            s = Regex.Replace(s, @"\b([A-Za-z_]\w*)\.orElse\s*\(([^)]+)\)", "($1 != null ? $1 : ($2))");
-            s = Regex.Replace(s, @"\b([A-Za-z_]\w*)\.get\s*\(\s*\)", "$1");
+            s = ReplaceBalancedCall(s, "Optional.ofNullable", arg => "(" + arg + ")");
+            s = ReplaceBalancedCall(s, "Optional.of", arg => "(" + arg + ")");
 
-            // --- StringBuilder lowering (backed by List<String> + String.join)
+            foreach (var v in optVars)
+            {
+                string ev = Regex.Escape(v);
+                s = Regex.Replace(s, @"\b" + ev + @"\.isPresent\s*\(\s*\)", "(" + v + " != null)");
+                s = Regex.Replace(s, @"\b" + ev + @"\.isEmpty\s*\(\s*\)", "(" + v + " == null)");
+                s = ReplaceBalancedCall(s, v + ".orElse", arg => "(" + v + " != null ? " + v + " : (" + arg + "))");
+                s = Regex.Replace(s, @"\b" + ev + @"\.get\s*\(\s*\)", v);
+            }
+
+            // --- StringBuilder lowering (backed by List<String> + String.join, balanced parens)
             var sbVars = new HashSet<string>(StringComparer.Ordinal);
             foreach (Match m in Regex.Matches(s, @"\bStringBuilder\s+([A-Za-z_]\w*)\s*="))
                 sbVars.Add(m.Groups[1].Value);
 
             s = Regex.Replace(s, @"\bStringBuilder\s+", "List<String> ");
             s = Regex.Replace(s, @"\bnew\s+StringBuilder\s*\(\s*\)", "new ArrayList<String>()");
-            s = Regex.Replace(s, @"\bnew\s+StringBuilder\s*\(([^)]+)\)", "new ArrayList<String>(Arrays.asList(String.valueOf($1)))");
+            s = ReplaceBalancedCall(s, "new StringBuilder", arg => "new ArrayList<String>(Arrays.asList(String.valueOf(" + arg + ")))");
             foreach (var v in sbVars)
             {
                 string ev = Regex.Escape(v);
-                s = Regex.Replace(s, @"\b" + ev + @"\.append\s*\(([^)]+)\)", v + ".add(String.valueOf($1))");
+                s = ReplaceBalancedCall(s, v + ".append", arg => v + ".add(String.valueOf(" + arg + "))");
                 s = Regex.Replace(s, @"\b" + ev + @"\.toString\s*\(\s*\)", "String.join(\"\", " + v + ")");
                 s = Regex.Replace(s, @"\b" + ev + @"\.length\s*\(\s*\)", "String.join(\"\", " + v + ").length()");
             }
@@ -329,7 +338,7 @@ namespace JavaFarmer.Compiler
             s = Regex.Replace(s, @"\bMap\.Entry<[^>]+>\s+", "Object ");
 
             // --- Comparator.comparing(fn) lowering
-            s = Regex.Replace(s, @"\bComparator\.comparing\s*\(([^)]+)\)", "$1");
+            s = ReplaceBalancedCall(s, "Comparator.comparing", arg => arg);
 
             // --- Chained Stream operations (.stream().filter().map().sorted().limit().toList()/collect()/count())
             if (s.IndexOf(".stream()", StringComparison.Ordinal) >= 0)
@@ -340,63 +349,153 @@ namespace JavaFarmer.Compiler
             return s;
         }
 
+        private static string ReplaceBalancedCall(string code, string prefix, Func<string, string> replacer)
+        {
+            if (string.IsNullOrEmpty(code) || code.IndexOf(prefix, StringComparison.Ordinal) < 0) return code;
+            var sb = new StringBuilder(code.Length);
+            int pos = 0;
+            while (pos < code.Length)
+            {
+                int idx = code.IndexOf(prefix, pos, StringComparison.Ordinal);
+                if (idx < 0)
+                {
+                    sb.Append(code, pos, code.Length - pos);
+                    break;
+                }
+                bool boundaryOk = idx == 0 || (!char.IsLetterOrDigit(code[idx - 1]) && code[idx - 1] != '_' && code[idx - 1] != '.');
+                int after = idx + prefix.Length;
+                while (after < code.Length && char.IsWhiteSpace(code[after])) after++;
+                if (boundaryOk && after < code.Length && code[after] == '(')
+                {
+                    int close = FindMatchingDelim(code, after, '(', ')');
+                    if (close > after)
+                    {
+                        sb.Append(code, pos, idx - pos);
+                        string inner = code.Substring(after + 1, close - after - 1).Trim();
+                        sb.Append(replacer(inner));
+                        pos = close + 1;
+                        continue;
+                    }
+                }
+                sb.Append(code, pos, idx - pos + prefix.Length);
+                pos = idx + prefix.Length;
+            }
+            return sb.ToString();
+        }
+
         private static string LowerStreamPipelines(string code)
         {
-            // Support common Stream pipelines:
-            //   xs.stream().filter(p).map(f).limit(n).collect(Collectors.toList())
-            //   xs.stream().filter(p).map(f).toList()
-            //   xs.stream().filter(p).count()
-            string s = code;
+            // Support arbitrary balanced-paren Stream pipelines, including lambdas containing method calls:
+            //   xs.stream().filter(x -> x.length() > 2).map(x -> x.trim()).limit(5).toList()
+            string s = Regex.Replace(code, @"\.collect\s*\(\s*Collectors\.toList\s*\(\s*\)\s*\)", ".toList()");
+            var sb = new StringBuilder(s.Length);
+            int pos = 0;
+            bool usedHelpers = false;
 
-            // Normalize .collect(Collectors.toList()) -> .toList()
-            s = Regex.Replace(s, @"\.collect\s*\(\s*Collectors\.toList\s*\(\s*\)\s*\)", ".toList()");
-
-            // Rewrite `src.stream().filter(p).map(m).toList()`
-            s = Regex.Replace(
-                s,
-                @"([A-Za-z_]\w*)\.stream\(\)\s*\.filter\(([^)]+)\)\s*\.map\(([^)]+)\)\s*\.toList\(\)",
-                "__jf_stream_filter_map($1, $2, $3)");
-
-            // Rewrite `src.stream().filter(p).toList()`
-            s = Regex.Replace(
-                s,
-                @"([A-Za-z_]\w*)\.stream\(\)\s*\.filter\(([^)]+)\)\s*\.toList\(\)",
-                "__jf_stream_filter($1, $2)");
-
-            // Rewrite `src.stream().map(m).toList()`
-            s = Regex.Replace(
-                s,
-                @"([A-Za-z_]\w*)\.stream\(\)\s*\.map\(([^)]+)\)\s*\.toList\(\)",
-                "__jf_stream_map($1, $2)");
-
-            // Rewrite `src.stream().filter(p).count()`
-            s = Regex.Replace(
-                s,
-                @"([A-Za-z_]\w*)\.stream\(\)\s*\.filter\(([^)]+)\)\s*\.count\(\)",
-                "__jf_stream_filter($1, $2).size()");
-
-            // Rewrite `src.stream().limit(n).toList()`
-            s = Regex.Replace(
-                s,
-                @"([A-Za-z_]\w*)\.stream\(\)\s*\.limit\(([^)]+)\)\s*\.toList\(\)",
-                "__jf_stream_limit($1, $2)");
-
-            // Rewrite `src.stream().sorted().toList()`
-            s = Regex.Replace(
-                s,
-                @"([A-Za-z_]\w*)\.stream\(\)\s*\.sorted\([^)]*\)\s*\.toList\(\)",
-                "__jf_stream_sorted($1)");
-
-            // Rewrite bare `src.stream().toList()` / `src.stream().count()`
-            s = Regex.Replace(s, @"([A-Za-z_]\w*)\.stream\(\)\s*\.toList\(\)", "new ArrayList<>($1)");
-            s = Regex.Replace(s, @"([A-Za-z_]\w*)\.stream\(\)\s*\.count\(\)", "$1.size()");
-
-            if (s.IndexOf("__jf_stream_", StringComparison.Ordinal) >= 0 &&
-                s.IndexOf("List<Object> __jf_stream_filter(", StringComparison.Ordinal) < 0)
+            while (pos < s.Length)
             {
-                s = StreamRuntimeHelpers + "\n" + s;
+                int stIdx = s.IndexOf(".stream()", pos, StringComparison.Ordinal);
+                if (stIdx < 0)
+                {
+                    sb.Append(s, pos, s.Length - pos);
+                    break;
+                }
+
+                int identEnd = stIdx;
+                int identStart = identEnd;
+                while (identStart > pos && (char.IsLetterOrDigit(s[identStart - 1]) || s[identStart - 1] == '_'))
+                    identStart--;
+
+                if (identStart == identEnd)
+                {
+                    sb.Append(s, pos, stIdx - pos + 9);
+                    pos = stIdx + 9;
+                    continue;
+                }
+
+                string src = s.Substring(identStart, identEnd - identStart);
+                int cur = stIdx + 9;
+                string acc = src;
+                bool matchedTerminal = false;
+
+                while (cur < s.Length)
+                {
+                    int look = cur;
+                    while (look < s.Length && char.IsWhiteSpace(s[look])) look++;
+                    if (look >= s.Length || s[look] != '.') break;
+                    look++;
+                    int opStart = look;
+                    while (look < s.Length && (char.IsLetterOrDigit(s[look]) || s[look] == '_')) look++;
+                    string op = s.Substring(opStart, look - opStart);
+                    while (look < s.Length && char.IsWhiteSpace(s[look])) look++;
+                    if (look >= s.Length || s[look] != '(') break;
+                    int close = FindMatchingDelim(s, look, '(', ')');
+                    if (close < 0) break;
+                    string arg = s.Substring(look + 1, close - look - 1).Trim();
+
+                    if (op == "filter")
+                    {
+                        acc = "__jf_stream_filter(" + acc + ", " + arg + ")";
+                        usedHelpers = true;
+                        cur = close + 1;
+                    }
+                    else if (op == "map")
+                    {
+                        acc = "__jf_stream_map(" + acc + ", " + arg + ")";
+                        usedHelpers = true;
+                        cur = close + 1;
+                    }
+                    else if (op == "limit")
+                    {
+                        acc = "__jf_stream_limit(" + acc + ", " + arg + ")";
+                        usedHelpers = true;
+                        cur = close + 1;
+                    }
+                    else if (op == "sorted")
+                    {
+                        acc = "__jf_stream_sorted(" + acc + ")";
+                        usedHelpers = true;
+                        cur = close + 1;
+                    }
+                    else if (op == "toList")
+                    {
+                        if (acc == src) acc = "new ArrayList<>(" + src + ")";
+                        cur = close + 1;
+                        matchedTerminal = true;
+                        break;
+                    }
+                    else if (op == "count")
+                    {
+                        acc = acc + ".size()";
+                        cur = close + 1;
+                        matchedTerminal = true;
+                        break;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+
+                if (matchedTerminal)
+                {
+                    sb.Append(s, pos, identStart - pos);
+                    sb.Append(acc);
+                    pos = cur;
+                }
+                else
+                {
+                    sb.Append(s, pos, stIdx - pos + 9);
+                    pos = stIdx + 9;
+                }
             }
-            return s;
+
+            string result = sb.ToString();
+            if (usedHelpers && result.IndexOf("List<Object> __jf_stream_filter(", StringComparison.Ordinal) < 0)
+            {
+                result = StreamRuntimeHelpers + "\n" + result;
+            }
+            return result;
         }
 
         private const string StreamRuntimeHelpers = @"// === Lowered Java Stream Helpers ===
@@ -640,16 +739,51 @@ List<Object> __jf_stream_sorted(List<Object> src) {
             return list;
         }
 
-        private static int FindMatchingBrace(string s, int openIndex)
+        private static int FindMatchingBrace(string s, int openIndex) => FindMatchingDelim(s, openIndex, '{', '}');
+
+        private static int FindMatchingDelim(string s, int openIndex, char openCh, char closeCh)
         {
             int depth = 0;
             bool inStr = false;
+            bool inChar = false;
+            bool inLineComment = false;
+            bool inBlockComment = false;
+
             for (int i = openIndex; i < s.Length; i++)
             {
-                if (s[i] == '"' && (i == 0 || s[i - 1] != '\\')) inStr = !inStr;
-                if (inStr) continue;
-                if (s[i] == '{') depth++;
-                else if (s[i] == '}')
+                char c = s[i];
+                if (inLineComment)
+                {
+                    if (c == '\n') inLineComment = false;
+                    continue;
+                }
+                if (inBlockComment)
+                {
+                    if (c == '*' && i + 1 < s.Length && s[i + 1] == '/') { inBlockComment = false; i++; }
+                    continue;
+                }
+                if (inStr)
+                {
+                    if (c == '\\') { i++; continue; }
+                    if (c == '"') inStr = false;
+                    continue;
+                }
+                if (inChar)
+                {
+                    if (c == '\\') { i++; continue; }
+                    if (c == '\'') inChar = false;
+                    continue;
+                }
+                if (c == '/' && i + 1 < s.Length)
+                {
+                    if (s[i + 1] == '/') { inLineComment = true; i++; continue; }
+                    if (s[i + 1] == '*') { inBlockComment = true; i++; continue; }
+                }
+                if (c == '"') { inStr = true; continue; }
+                if (c == '\'') { inChar = true; continue; }
+
+                if (c == openCh) depth++;
+                else if (c == closeCh)
                 {
                     depth--;
                     if (depth == 0) return i;
