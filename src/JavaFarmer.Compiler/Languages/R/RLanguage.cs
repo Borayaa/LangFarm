@@ -51,8 +51,19 @@ namespace JavaFarmer.Compiler
         static readonly IReadOnlyCollection<string> keywords = RlLexer.Keywords.OrderBy(k => k, StringComparer.Ordinal).ToList();
         public override IReadOnlyCollection<string> Keywords => keywords;
 
-        /// <summary>An R script has no entry function: a new window is empty.</summary>
-        public override string NewFileTemplate(string fileName, out int caret) { caret = 0; return ""; }
+        /// <summary>Starter tidyverse + live SQLite template for new R scripts.</summary>
+        public override string NewFileTemplate(string fileName, out int caret)
+        {
+            string tmpl =
+                "# Tidyverse + Live Farm Analytics (runs in-game and in embedded RStudio Desktop)\n" +
+                "library(tidyverse)\n\n" +
+                "yields <- c(42, 68, 95, 51)\n" +
+                "summary_tbl <- yields |>\n" +
+                "    slice_head(n = 3)\n" +
+                "print(summary_tbl)\n";
+            caret = tmpl.Length;
+            return tmpl;
+        }
 
         protected override ValueFormat CreateValueFormat() => new RlValueFormat();
 
@@ -68,7 +79,7 @@ namespace JavaFarmer.Compiler
     {
         public static IrModule Build(string source, CompileOptions options, List<Diagnostic> errors)
         {
-            source = source ?? "";
+            source = RTidyversePreprocessor.Transform(source ?? "");
             RlProgram prog;
             try { prog = RlParser.Parse(source); }
             catch (RlSyntaxError e)

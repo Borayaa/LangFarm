@@ -57,6 +57,8 @@ else
   echo "warning: $ROOT/content does not exist: the package has no docs/strings for the other languages (the game shows its Python docs)" >&2
 fi
 [[ -f "$ROOT/README.md" ]] && cp "$ROOT/README.md" "$PLUGIN_DIR/README.md"
+[[ -f "$ROOT/scripts/setup-studios.ps1" ]] && cp "$ROOT/scripts/setup-studios.ps1" "$PLUGIN_DIR/setup-studios.ps1"
+[[ -f "$ROOT/scripts/setup-studios.sh" ]] && cp "$ROOT/scripts/setup-studios.sh" "$PLUGIN_DIR/setup-studios.sh"
 
 ZIP="$DIST_ROOT/JavaFarmer-$VERSION.zip"
 rm -f "$ZIP"

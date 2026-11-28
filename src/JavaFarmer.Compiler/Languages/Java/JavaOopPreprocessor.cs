@@ -77,9 +77,21 @@ namespace JavaFarmer.Compiler
                 || source.IndexOf("Polyglot.", StringComparison.Ordinal) >= 0;
         }
 
+        public static bool UsesStdlibFeatures(string source)
+        {
+            if (string.IsNullOrEmpty(source)) return false;
+            return source.IndexOf("Optional", StringComparison.Ordinal) >= 0
+                || source.IndexOf("StringBuilder", StringComparison.Ordinal) >= 0
+                || source.IndexOf("Comparator.comparing", StringComparison.Ordinal) >= 0
+                || source.IndexOf("Map.Entry", StringComparison.Ordinal) >= 0
+                || source.IndexOf(".stream()", StringComparison.Ordinal) >= 0
+                || source.IndexOf("::", StringComparison.Ordinal) >= 0;
+        }
+
         /// <summary>
         /// Validates all interface contracts and lowers classes, constructors, inheritance, instance/interface
-        /// method calls, Java SQL (FarmDB / JDBC), and Java <-> R (RBridge / RStudio / Polyglot) calls.
+        /// method calls, Java stdlib (Optional, StringBuilder, Streams, Comparator, Map.Entry, method refs),
+        /// Java SQL (FarmDB / JDBC), and Java <-> R (RBridge / RStudio / Polyglot) calls.
         /// </summary>
         public static JavaOopResult Transform(string source)
         {
@@ -87,11 +99,13 @@ namespace JavaFarmer.Compiler
             bool hasOop = UsesOopFeatures(source);
             bool hasSql = UsesSqlFeatures(source);
             bool hasRBridge = UsesRBridgeFeatures(source);
-            if (!hasOop && !hasSql && !hasRBridge) return result;
+            bool hasStdlib = UsesStdlibFeatures(source);
+            if (!hasOop && !hasSql && !hasRBridge && !hasStdlib) return result;
 
             if (!hasOop)
             {
-                result.DesugaredSource = RewriteJavaBridgeCalls(result.DesugaredSource);
+                string rewrittenSimple = RewriteJavaStdlib(result.DesugaredSource);
+                result.DesugaredSource = RewriteJavaBridgeCalls(rewrittenSimple);
                 return result;
             }
 
@@ -261,10 +275,158 @@ namespace JavaFarmer.Compiler
                     "Map<String, Object> $1");
             }
 
-            string combined = RewriteJavaBridgeCalls(loweredHelpers + "\n" + rewritten);
+            string combined = RewriteJavaBridgeCalls(RewriteJavaStdlib(loweredHelpers + "\n" + rewritten));
             result.DesugaredSource = combined;
             return result;
         }
+
+        /// <summary>
+        /// Lowers Java standard library features: Optional, StringBuilder, Comparator.comparing,
+        /// Map.Entry, method references (Type::method), and chained Stream operations.
+        /// </summary>
+        private static string RewriteJavaStdlib(string code)
+        {
+            if (string.IsNullOrEmpty(code)) return code ?? "";
+            string s = code;
+
+            // --- Method references (Type::method) -> lambdas
+            s = Regex.Replace(s, @"\bSystem\.out::println\b", "__x -> System.out.println(__x)");
+            s = Regex.Replace(s, @"\bString::valueOf\b", "__x -> String.valueOf(__x)");
+            s = Regex.Replace(s, @"\bString::toUpperCase\b", "__x -> __x.toUpperCase()");
+            s = Regex.Replace(s, @"\bString::toLowerCase\b", "__x -> __x.toLowerCase()");
+            s = Regex.Replace(s, @"\bString::length\b", "__x -> __x.length()");
+            s = Regex.Replace(s, @"\bString::trim\b", "__x -> __x.trim()");
+            s = Regex.Replace(s, @"\bMath::abs\b", "__x -> Math.abs(__x)");
+            s = Regex.Replace(s, @"\b([A-Za-z_]\w*)::([a-z_]\w*)\b", "__x -> $1.$2(__x)");
+
+            // --- Optional<T> lowering
+            s = Regex.Replace(s, @"\bOptional<[^>]+>\s+", "Object ");
+            s = Regex.Replace(s, @"\bOptional\.empty\s*\(\s*\)", "null");
+            s = Regex.Replace(s, @"\bOptional\.ofNullable\s*\(([^)]+)\)", "($1)");
+            s = Regex.Replace(s, @"\bOptional\.of\s*\(([^)]+)\)", "($1)");
+            s = Regex.Replace(s, @"\b([A-Za-z_]\w*)\.isPresent\s*\(\s*\)", "($1 != null)");
+            s = Regex.Replace(s, @"\b([A-Za-z_]\w*)\.isEmpty\s*\(\s*\)", "($1 == null)");
+            s = Regex.Replace(s, @"\b([A-Za-z_]\w*)\.orElse\s*\(([^)]+)\)", "($1 != null ? $1 : ($2))");
+            s = Regex.Replace(s, @"\b([A-Za-z_]\w*)\.get\s*\(\s*\)", "$1");
+
+            // --- StringBuilder lowering (backed by List<String> + String.join)
+            var sbVars = new HashSet<string>(StringComparer.Ordinal);
+            foreach (Match m in Regex.Matches(s, @"\bStringBuilder\s+([A-Za-z_]\w*)\s*="))
+                sbVars.Add(m.Groups[1].Value);
+
+            s = Regex.Replace(s, @"\bStringBuilder\s+", "List<String> ");
+            s = Regex.Replace(s, @"\bnew\s+StringBuilder\s*\(\s*\)", "new ArrayList<String>()");
+            s = Regex.Replace(s, @"\bnew\s+StringBuilder\s*\(([^)]+)\)", "new ArrayList<String>(Arrays.asList(String.valueOf($1)))");
+            foreach (var v in sbVars)
+            {
+                string ev = Regex.Escape(v);
+                s = Regex.Replace(s, @"\b" + ev + @"\.append\s*\(([^)]+)\)", v + ".add(String.valueOf($1))");
+                s = Regex.Replace(s, @"\b" + ev + @"\.toString\s*\(\s*\)", "String.join(\"\", " + v + ")");
+                s = Regex.Replace(s, @"\b" + ev + @"\.length\s*\(\s*\)", "String.join(\"\", " + v + ").length()");
+            }
+
+            // --- Map.Entry lowering
+            s = Regex.Replace(s, @"\bMap\.Entry<[^>]+>\s+", "Object ");
+
+            // --- Comparator.comparing(fn) lowering
+            s = Regex.Replace(s, @"\bComparator\.comparing\s*\(([^)]+)\)", "$1");
+
+            // --- Chained Stream operations (.stream().filter().map().sorted().limit().toList()/collect()/count())
+            if (s.IndexOf(".stream()", StringComparison.Ordinal) >= 0)
+            {
+                s = LowerStreamPipelines(s);
+            }
+
+            return s;
+        }
+
+        private static string LowerStreamPipelines(string code)
+        {
+            // Support common Stream pipelines:
+            //   xs.stream().filter(p).map(f).limit(n).collect(Collectors.toList())
+            //   xs.stream().filter(p).map(f).toList()
+            //   xs.stream().filter(p).count()
+            string s = code;
+
+            // Normalize .collect(Collectors.toList()) -> .toList()
+            s = Regex.Replace(s, @"\.collect\s*\(\s*Collectors\.toList\s*\(\s*\)\s*\)", ".toList()");
+
+            // Rewrite `src.stream().filter(p).map(m).toList()`
+            s = Regex.Replace(
+                s,
+                @"([A-Za-z_]\w*)\.stream\(\)\s*\.filter\(([^)]+)\)\s*\.map\(([^)]+)\)\s*\.toList\(\)",
+                "__jf_stream_filter_map($1, $2, $3)");
+
+            // Rewrite `src.stream().filter(p).toList()`
+            s = Regex.Replace(
+                s,
+                @"([A-Za-z_]\w*)\.stream\(\)\s*\.filter\(([^)]+)\)\s*\.toList\(\)",
+                "__jf_stream_filter($1, $2)");
+
+            // Rewrite `src.stream().map(m).toList()`
+            s = Regex.Replace(
+                s,
+                @"([A-Za-z_]\w*)\.stream\(\)\s*\.map\(([^)]+)\)\s*\.toList\(\)",
+                "__jf_stream_map($1, $2)");
+
+            // Rewrite `src.stream().filter(p).count()`
+            s = Regex.Replace(
+                s,
+                @"([A-Za-z_]\w*)\.stream\(\)\s*\.filter\(([^)]+)\)\s*\.count\(\)",
+                "__jf_stream_filter($1, $2).size()");
+
+            // Rewrite `src.stream().limit(n).toList()`
+            s = Regex.Replace(
+                s,
+                @"([A-Za-z_]\w*)\.stream\(\)\s*\.limit\(([^)]+)\)\s*\.toList\(\)",
+                "__jf_stream_limit($1, $2)");
+
+            // Rewrite `src.stream().sorted().toList()`
+            s = Regex.Replace(
+                s,
+                @"([A-Za-z_]\w*)\.stream\(\)\s*\.sorted\([^)]*\)\s*\.toList\(\)",
+                "__jf_stream_sorted($1)");
+
+            // Rewrite bare `src.stream().toList()` / `src.stream().count()`
+            s = Regex.Replace(s, @"([A-Za-z_]\w*)\.stream\(\)\s*\.toList\(\)", "new ArrayList<>($1)");
+            s = Regex.Replace(s, @"([A-Za-z_]\w*)\.stream\(\)\s*\.count\(\)", "$1.size()");
+
+            if (s.IndexOf("__jf_stream_", StringComparison.Ordinal) >= 0 &&
+                s.IndexOf("List<Object> __jf_stream_filter(", StringComparison.Ordinal) < 0)
+            {
+                s = StreamRuntimeHelpers + "\n" + s;
+            }
+            return s;
+        }
+
+        private const string StreamRuntimeHelpers = @"// === Lowered Java Stream Helpers ===
+List<Object> __jf_stream_filter(List<Object> src, java.util.function.Function<Object, Boolean> pred) {
+    List<Object> out = new ArrayList<>();
+    for (Object item : src) { if (pred.apply(item)) out.add(item); }
+    return out;
+}
+List<Object> __jf_stream_map(List<Object> src, java.util.function.Function<Object, Object> fn) {
+    List<Object> out = new ArrayList<>();
+    for (Object item : src) { out.add(fn.apply(item)); }
+    return out;
+}
+List<Object> __jf_stream_filter_map(List<Object> src, java.util.function.Function<Object, Boolean> pred, java.util.function.Function<Object, Object> fn) {
+    List<Object> out = new ArrayList<>();
+    for (Object item : src) { if (pred.apply(item)) out.add(fn.apply(item)); }
+    return out;
+}
+List<Object> __jf_stream_limit(List<Object> src, int n) {
+    List<Object> out = new ArrayList<>();
+    int i = 0;
+    for (Object item : src) { if (i >= n) break; out.add(item); i++; }
+    return out;
+}
+List<Object> __jf_stream_sorted(List<Object> src) {
+    List<Object> out = new ArrayList<>(src);
+    Collections.sort(out);
+    return out;
+}
+";
 
         private static string RewriteInstanceCall(string code, string varName, string methodName, string targetFunc)
         {

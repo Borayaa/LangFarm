@@ -1,9 +1,11 @@
 // Native Unity uGUI Factory for JavaFarmer.Plugin
-// Clones the game's own ColoredButton, TMP_FontAsset, and uGUI Canvas hierarchy so every
+// Clones the game's own ColoredButton, TMP_FontAsset, TooltipAccessor, and uGUI Canvas hierarchy so every
 // added button, screen, tab, scroll area, and input field matches The Farmer Was Replaced natively.
 // Pure native Unity uGUI (zero legacy immediate-mode GUI).
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using HarmonyLib;
 using TMPro;
 using UnityEngine;
@@ -19,12 +21,25 @@ namespace JavaFarmer.Plugin.NativeUI
         private static TMP_FontAsset cachedCodeFont;
         private static ColoredButton cachedButtonTemplate;
 
+        // Verified serialized private fields on Utils.dll ColoredButton (from game.md)
+        private static readonly FieldInfo fButtonPanel = AccessTools.Field(typeof(ColoredButton), "buttonPanel");
+        private static readonly FieldInfo fButton = AccessTools.Field(typeof(ColoredButton), "button");
+        private static readonly FieldInfo fNameText = AccessTools.Field(typeof(ColoredButton), "nameText");
+        private static readonly FieldInfo fTooltipPos = AccessTools.Field(typeof(ColoredButton), "tooltipPos");
+        private static readonly FieldInfo fTooltipAnchor = AccessTools.Field(typeof(ColoredButton), "tooltipAnchor");
+        private static readonly FieldInfo fNormalColor = AccessTools.Field(typeof(ColoredButton), "normalColor");
+        private static readonly FieldInfo fDisabledColor = AccessTools.Field(typeof(ColoredButton), "disabledColor");
+        private static readonly FieldInfo fRunningColor = AccessTools.Field(typeof(ColoredButton), "runningColor");
+        private static readonly FieldInfo fResearchPlusButton = AccessTools.Field(typeof(ResearchMenu), "plusButton");
+
         public static readonly Color BgWindow = new Color(0.11f, 0.13f, 0.16f, 0.99f);
         public static readonly Color BgHeader = new Color(0.14f, 0.16f, 0.20f, 1f);
         public static readonly Color BgSidebar = new Color(0.09f, 0.11f, 0.14f, 1f);
         public static readonly Color BgEditor = new Color(0.08f, 0.09f, 0.12f, 1f);
         public static readonly Color BgPanel = new Color(0.13f, 0.15f, 0.19f, 1f);
         public static readonly Color BgRowAlt = new Color(0.11f, 0.13f, 0.17f, 1f);
+        public static readonly Color DefaultButtonColor = new Color(0.20f, 0.23f, 0.28f, 1f);
+        public static readonly Color DisabledButtonColor = new Color(0.14f, 0.16f, 0.19f, 0.75f);
         public static readonly Color AccentBlue = new Color(0.18f, 0.45f, 0.78f, 1f);
         public static readonly Color AccentGreen = new Color(0.17f, 0.50f, 0.30f, 1f);
         public static readonly Color AccentAmber = new Color(0.68f, 0.44f, 0.14f, 1f);
@@ -40,25 +55,52 @@ namespace JavaFarmer.Plugin.NativeUI
         {
             try
             {
+                // 1. Exact interactive HUD Canvas from MainSim.Inst.researchMenu (verified in game.md)
+                var rm = MainSim.Inst?.researchMenu;
+                if (rm != null)
+                {
+                    var plusGo = fResearchPlusButton?.GetValue(rm) as GameObject;
+                    if (plusGo != null)
+                    {
+                        var c = plusGo.GetComponentInParent<Canvas>();
+                        if (c != null) return EnsureGraphicRaycaster(c);
+                    }
+                    var rmCanvas = rm.GetComponentInParent<Canvas>();
+                    if (rmCanvas != null) return EnsureGraphicRaycaster(rmCanvas);
+                }
+
+                // 2. Named fallback
                 var research = GameObject.Find("OverlayUI/ResearchCanvas");
                 if (research != null)
                 {
                     var c = research.GetComponent<Canvas>();
-                    if (c != null) return c;
+                    if (c != null) return EnsureGraphicRaycaster(c);
                 }
                 var overlay = GameObject.Find("OverlayUI");
                 if (overlay != null)
                 {
                     var c = overlay.GetComponentInChildren<Canvas>(true);
-                    if (c != null) return c;
+                    if (c != null) return EnsureGraphicRaycaster(c);
                 }
+
+                // 3. Highest-sorting active canvas
                 var all = Object.FindObjectsOfType<Canvas>();
-                return all.OrderByDescending(c => c.sortingOrder).FirstOrDefault();
+                var best = all.Where(c => c != null && c.isActiveAndEnabled).OrderByDescending(c => c.sortingOrder).FirstOrDefault()
+                    ?? all.OrderByDescending(c => c.sortingOrder).FirstOrDefault();
+                return EnsureGraphicRaycaster(best);
             }
             catch
             {
                 return null;
             }
+        }
+
+        public static Canvas EnsureGraphicRaycaster(Canvas canvas)
+        {
+            if (canvas == null) return null;
+            if (canvas.GetComponent<GraphicRaycaster>() == null)
+                canvas.gameObject.AddComponent<GraphicRaycaster>();
+            return canvas;
         }
 
         public static TMP_FontAsset GetUiFont()
@@ -67,7 +109,7 @@ namespace JavaFarmer.Plugin.NativeUI
             try
             {
                 var cb = FindButtonTemplate();
-                var t = cb != null ? cb.GetComponentInChildren<TextMeshProUGUI>(true) : null;
+                var t = cb != null ? (GetNameText(cb) ?? cb.GetComponentInChildren<TextMeshProUGUI>(true)) : null;
                 if (t != null && t.font != null) { cachedUiFont = t.font; return cachedUiFont; }
                 var anyTmp = Object.FindObjectOfType<TextMeshProUGUI>();
                 if (anyTmp != null && anyTmp.font != null) cachedUiFont = anyTmp.font;
@@ -103,7 +145,7 @@ namespace JavaFarmer.Plugin.NativeUI
             if (cachedButtonTemplate != null) return cachedButtonTemplate;
             try
             {
-                var menu = Object.FindObjectOfType<Menu>();
+                var menu = MainSim.Inst?.menu ?? Object.FindObjectOfType<Menu>();
                 if (menu != null)
                 {
                     var opt = AccessTools.Field(typeof(Menu), "options")?.GetValue(menu) as OptionMenu;
@@ -115,7 +157,8 @@ namespace JavaFarmer.Plugin.NativeUI
                 }
                 foreach (var cb in Object.FindObjectsOfType<ColoredButton>())
                 {
-                    if (cb != null && cb.GetComponentInChildren<TextMeshProUGUI>(true) != null)
+                    if (cb != null && GetButtonPanel(cb) != null && GetInnerButton(cb) != null &&
+                        (GetNameText(cb) != null || cb.GetComponentInChildren<TextMeshProUGUI>(true) != null))
                     {
                         cachedButtonTemplate = cb;
                         return cachedButtonTemplate;
@@ -126,6 +169,10 @@ namespace JavaFarmer.Plugin.NativeUI
             return null;
         }
 
+        public static Image GetButtonPanel(ColoredButton cb) => cb != null ? fButtonPanel?.GetValue(cb) as Image : null;
+        public static Button GetInnerButton(ColoredButton cb) => cb != null ? fButton?.GetValue(cb) as Button : null;
+        public static TextMeshProUGUI GetNameText(ColoredButton cb) => cb != null ? fNameText?.GetValue(cb) as TextMeshProUGUI : null;
+
         public static void DisablePersistentListeners(UnityEventBase evt)
         {
             if (evt == null) return;
@@ -133,9 +180,82 @@ namespace JavaFarmer.Plugin.NativeUI
                 evt.SetPersistentListenerState(i, UnityEventCallState.Off);
         }
 
+        private static void WireButtonClick(GameObject root, ColoredButton cb, Action onClick)
+        {
+            if (root == null) return;
+            var allButtons = root.GetComponentsInChildren<Button>(true);
+            foreach (var b in allButtons)
+            {
+                if (b == null) continue;
+                DisablePersistentListeners(b.onClick);
+                b.onClick.RemoveAllListeners();
+            }
+
+            var primary = GetInnerButton(cb)
+                ?? root.GetComponent<Button>()
+                ?? (allButtons.Length > 0 ? allButtons[0] : null);
+
+            if (primary == null)
+            {
+                var panel = GetButtonPanel(cb);
+                primary = (panel != null ? panel.gameObject : root).AddComponent<Button>();
+            }
+
+            if (cb != null)
+                fButton?.SetValue(cb, primary);
+
+            primary.interactable = true;
+            if (onClick != null)
+                primary.onClick.AddListener(() => onClick());
+        }
+
+        private static void EnsureTooltipWired(GameObject root, ColoredButton cb, Image panel, string tooltip)
+        {
+            if (cb == null) return;
+            cb.tooltipDescription = tooltip ?? "";
+
+            var existingPos = fTooltipPos?.GetValue(cb) as Transform;
+            if (existingPos == null)
+                fTooltipPos?.SetValue(cb, cb.transform);
+
+            if (panel != null)
+                panel.raycastTarget = true;
+
+            bool foundAccessor = false;
+            foreach (var acc in root.GetComponentsInChildren<TooltipAccessor>(true))
+            {
+                if (acc == null) continue;
+                acc.tooltipHandler = cb.gameObject;
+                foundAccessor = true;
+            }
+
+            var raycastHost = panel != null
+                ? panel.gameObject
+                : (GetInnerButton(cb)?.gameObject ?? cb.gameObject);
+
+            if (raycastHost != null)
+            {
+                var hostAcc = raycastHost.GetComponent<TooltipAccessor>();
+                if (hostAcc == null && !foundAccessor)
+                    hostAcc = raycastHost.AddComponent<TooltipAccessor>();
+                if (hostAcc != null)
+                    hostAcc.tooltipHandler = cb.gameObject;
+            }
+        }
+
+        private static void DestroyLocalizers(GameObject root)
+        {
+            if (root == null) return;
+            foreach (var loc in root.GetComponentsInChildren<TMPTextLocalizer>(true))
+            {
+                if (loc != null) Object.DestroyImmediate(loc);
+            }
+        }
+
         /// <summary>
-        /// Creates a native game button by cloning the game's ColoredButton prefab (with fallback to native uGUI Button).
-        /// Matches the game's hover, press, sound, font, and tooltip system identically.
+        /// Creates a native game button by cloning the game's ColoredButton prefab (with full ColoredButton fallback).
+        /// Uses ColoredButton's serialized buttonPanel, button, nameText, normalColor, and TooltipAccessor so hover,
+        /// click, press sound, font, and tooltips behave identically to vanilla game buttons.
         /// </summary>
         public static ColoredButton CreateButton(Transform parent, string label, string tooltip, Action onClick, float width = -1f, float height = 30f, Color? tint = null)
         {
@@ -148,56 +268,91 @@ namespace JavaFarmer.Plugin.NativeUI
                 go = Object.Instantiate(template.gameObject, parent);
                 go.name = "Btn_" + SanitizeName(label);
                 go.SetActive(true);
-                cb = go.GetComponent<ColoredButton>();
-                var btn = go.GetComponent<Button>();
-                if (btn != null)
-                {
-                    DisablePersistentListeners(btn.onClick);
-                    btn.onClick = new Button.ButtonClickedEvent();
-                    if (onClick != null) btn.onClick.AddListener(() => onClick());
-                }
-                // Remove TMPTextLocalizer if present so custom labels don't get overwritten by missing loc keys
-                var loc = go.GetComponentInChildren<TMPTextLocalizer>(true);
-                if (loc != null) Object.DestroyImmediate(loc);
 
-                cb.Text = label;
-                cb.tooltipDescription = tooltip ?? "";
-                var txt = go.GetComponentInChildren<TextMeshProUGUI>(true);
-                if (txt != null)
+                cb = go.GetComponent<ColoredButton>() ?? go.GetComponentInChildren<ColoredButton>(true);
+                DestroyLocalizers(go);
+
+                var panel = GetButtonPanel(cb) ?? go.GetComponent<Image>() ?? go.GetComponentInChildren<Image>(true);
+                if (cb != null && panel != null)
+                    fButtonPanel?.SetValue(cb, panel);
+
+                WireButtonClick(go, cb, onClick);
+
+                var txt = GetNameText(cb) ?? go.GetComponentInChildren<TextMeshProUGUI>(true);
+                if (txt == null)
                 {
-                    txt.text = label;
-                    txt.fontSize = 14f;
-                    txt.enableAutoSizing = true;
-                    txt.fontSizeMin = 10f;
-                    txt.fontSizeMax = 15f;
-                    txt.overflowMode = TextOverflowModes.Ellipsis;
+                    var txtHost = panel != null ? panel.transform : go.transform;
+                    var txtGo = new GameObject("Text", typeof(RectTransform), typeof(TextMeshProUGUI));
+                    txtGo.transform.SetParent(txtHost, false);
+                    StretchFill((RectTransform)txtGo.transform, 4f, 4f, 2f, 2f);
+                    txt = txtGo.GetComponent<TextMeshProUGUI>();
+                    var f = GetUiFont();
+                    if (f != null) txt.font = f;
+                    txt.color = TextPrimary;
+                    txt.alignment = TextAlignmentOptions.Center;
                 }
-                if (tint.HasValue)
+                txt.gameObject.SetActive(true);
+                txt.raycastTarget = false;
+                txt.text = label ?? "";
+                txt.fontSize = 14f;
+                txt.enableAutoSizing = true;
+                txt.fontSizeMin = 10f;
+                txt.fontSizeMax = 15f;
+                txt.enableWordWrapping = false;
+                txt.overflowMode = TextOverflowModes.Ellipsis;
+
+                if (cb != null)
                 {
-                    var img = go.GetComponent<Image>();
-                    if (img != null) img.color = tint.Value;
+                    fNameText?.SetValue(cb, txt);
+                    EnsureTooltipWired(go, cb, panel, tooltip);
+                    cb.NormalColor = tint ?? DefaultButtonColor;
+                    cb.hovered = false;
+                    cb.pressed = false;
+                    cb.State = ColoredButton.ButtonState.normal;
+                    cb.UpdateColor();
                 }
             }
             else
             {
-                go = new GameObject("Btn_" + SanitizeName(label), typeof(RectTransform), typeof(Image), typeof(Button), typeof(ColoredButton));
+                go = new GameObject("Btn_" + SanitizeName(label), typeof(RectTransform), typeof(Image), typeof(Button), typeof(ColoredButton), typeof(TooltipAccessor));
                 go.transform.SetParent(parent, false);
                 var img = go.GetComponent<Image>();
-                img.color = tint ?? new Color(0.22f, 0.25f, 0.30f, 1f);
+                img.color = tint ?? DefaultButtonColor;
+                img.raycastTarget = true;
+
                 var btn = go.GetComponent<Button>();
+                btn.targetGraphic = img;
+                btn.interactable = true;
                 if (onClick != null) btn.onClick.AddListener(() => onClick());
-                cb = go.GetComponent<ColoredButton>();
-                cb.tooltipDescription = tooltip ?? "";
 
                 var txtGo = new GameObject("Text", typeof(RectTransform), typeof(TextMeshProUGUI));
                 txtGo.transform.SetParent(go.transform, false);
-                StretchFill((RectTransform)txtGo.transform);
+                StretchFill((RectTransform)txtGo.transform, 4f, 4f, 2f, 2f);
                 var tmp = txtGo.GetComponent<TextMeshProUGUI>();
                 if (GetUiFont() != null) tmp.font = GetUiFont();
-                tmp.text = label;
+                tmp.text = label ?? "";
                 tmp.fontSize = 14f;
+                tmp.enableAutoSizing = true;
+                tmp.fontSizeMin = 10f;
+                tmp.fontSizeMax = 15f;
                 tmp.color = TextPrimary;
                 tmp.alignment = TextAlignmentOptions.Center;
+                tmp.raycastTarget = false;
+
+                cb = go.GetComponent<ColoredButton>();
+                fButtonPanel?.SetValue(cb, img);
+                fButton?.SetValue(cb, btn);
+                fNameText?.SetValue(cb, tmp);
+                fTooltipPos?.SetValue(cb, go.transform);
+                fTooltipAnchor?.SetValue(cb, TooltipInfo.Anchor.Auto);
+                fNormalColor?.SetValue(cb, tint ?? DefaultButtonColor);
+                fDisabledColor?.SetValue(cb, DisabledButtonColor);
+                fRunningColor?.SetValue(cb, AccentGreen);
+                EnsureTooltipWired(go, cb, img, tooltip);
+                cb.hovered = false;
+                cb.pressed = false;
+                cb.State = ColoredButton.ButtonState.normal;
+                cb.UpdateColor();
             }
 
             var le = go.GetComponent<LayoutElement>() ?? go.AddComponent<LayoutElement>();
@@ -208,57 +363,134 @@ namespace JavaFarmer.Plugin.NativeUI
             return cb;
         }
 
-        /// <summary>Clones an existing in-game icon button (like AddFileButton, InfoButton, or DocsWindow BackButton) cleanly.</summary>
+        /// <summary>
+        /// Clones an existing in-game icon ColoredButton (such as ResearchMenu.plusButton, infoButton, or DocsWindow's
+        /// Back/Table-of-Contents button) while preserving ColoredButton.buttonPanel, Button, and TooltipAccessor intact
+        /// and hiding only the decorative inner icon glyph so our crisp text label renders inside the native button frame.
+        /// </summary>
         public static ColoredButton CloneNativeButton(GameObject sourceButton, Transform parent, string objectName, string textLabel, string tooltip, Action onClick)
         {
+            if (sourceButton == null || parent == null) return null;
+
             var clone = Object.Instantiate(sourceButton, parent);
             clone.name = objectName;
             clone.SetActive(true);
 
-            var btn = clone.GetComponent<Button>();
+            var cb = clone.GetComponent<ColoredButton>() ?? clone.GetComponentInChildren<ColoredButton>(true);
+            var panel = GetButtonPanel(cb);
+            var btn = GetInnerButton(cb) ?? clone.GetComponent<Button>() ?? clone.GetComponentInChildren<Button>(true);
+
+            if (panel == null && btn != null)
+                panel = btn.targetGraphic as Image ?? btn.GetComponent<Image>();
+            if (panel == null)
+                panel = clone.GetComponent<Image>();
+
+            // Protect every node along the paths to ColoredButton, buttonPanel, Button, targetGraphic, and tooltipPos
+            var protectedNodes = new HashSet<Transform>();
+            void ProtectChain(Transform t)
+            {
+                while (t != null)
+                {
+                    protectedNodes.Add(t);
+                    if (t == clone.transform) break;
+                    t = t.parent;
+                }
+            }
+
+            ProtectChain(clone.transform);
+            if (cb != null)
+            {
+                ProtectChain(cb.transform);
+                ProtectChain(fTooltipPos?.GetValue(cb) as Transform);
+            }
+            if (panel != null) ProtectChain(panel.transform);
             if (btn != null)
             {
-                DisablePersistentListeners(btn.onClick);
-                btn.onClick = new Button.ButtonClickedEvent();
-                if (onClick != null) btn.onClick.AddListener(() => onClick());
+                ProtectChain(btn.transform);
+                if (btn.targetGraphic != null) ProtectChain(btn.targetGraphic.transform);
             }
 
-            // Hide child icon sprite images (keep root button background Image intact)
-            foreach (Transform child in clone.transform)
+            // Ensure all protected structural nodes stay active so the native button box & raycast remain intact
+            foreach (var node in protectedNodes)
             {
-                var childImg = child.GetComponent<Image>();
-                if (childImg != null && child.GetComponent<TextMeshProUGUI>() == null)
-                    child.gameObject.SetActive(false);
+                if (node != null && !node.gameObject.activeSelf)
+                    node.gameObject.SetActive(true);
             }
 
-            var loc = clone.GetComponentInChildren<TMPTextLocalizer>(true);
-            if (loc != null) Object.DestroyImmediate(loc);
+            // Hide ONLY decorative icon sprites (never buttonPanel, Button, targetGraphic, or their ancestors)
+            foreach (var img in clone.GetComponentsInChildren<Image>(true))
+            {
+                if (img == null) continue;
+                if (img == panel) continue;
+                if (btn != null && img == btn.targetGraphic) continue;
+                if (img.GetComponent<Button>() != null || img.GetComponent<ColoredButton>() != null) continue;
+                if (protectedNodes.Contains(img.transform)) continue;
+                img.gameObject.SetActive(false);
+            }
+            foreach (var raw in clone.GetComponentsInChildren<RawImage>(true))
+            {
+                if (raw == null || protectedNodes.Contains(raw.transform)) continue;
+                raw.gameObject.SetActive(false);
+            }
 
-            var tmp = clone.GetComponentInChildren<TextMeshProUGUI>(true);
+            DestroyLocalizers(clone);
+
+            if (panel != null)
+            {
+                panel.enabled = true;
+                panel.raycastTarget = true;
+            }
+
+            if (cb == null)
+            {
+                cb = clone.AddComponent<ColoredButton>();
+                fButtonPanel?.SetValue(cb, panel);
+                fNormalColor?.SetValue(cb, panel != null ? panel.color : DefaultButtonColor);
+                fDisabledColor?.SetValue(cb, DisabledButtonColor);
+                fRunningColor?.SetValue(cb, AccentGreen);
+                fTooltipPos?.SetValue(cb, clone.transform);
+                fTooltipAnchor?.SetValue(cb, TooltipInfo.Anchor.Auto);
+            }
+            else if (panel != null && GetButtonPanel(cb) == null)
+            {
+                fButtonPanel?.SetValue(cb, panel);
+            }
+
+            // Wire click onto ColoredButton's actual serialized Button (disabling all prefab persistent listeners)
+            WireButtonClick(clone, cb, onClick);
+
+            // Place or reuse TextMeshProUGUI inside buttonPanel with raycastTarget = false so TooltipAccessor receives hover
+            var tmp = GetNameText(cb) ?? clone.GetComponentInChildren<TextMeshProUGUI>(true);
             if (tmp == null)
             {
+                var labelParent = panel != null ? panel.transform : cb.transform;
                 var txtGo = new GameObject("Label", typeof(RectTransform), typeof(TextMeshProUGUI));
-                txtGo.transform.SetParent(clone.transform, false);
-                StretchFill((RectTransform)txtGo.transform, 4f, 4f, 4f, 4f);
+                txtGo.transform.SetParent(labelParent, false);
+                StretchFill((RectTransform)txtGo.transform, 4f, 4f, 3f, 3f);
                 tmp = txtGo.GetComponent<TextMeshProUGUI>();
-                var f = GetUiFont();
-                if (f != null) tmp.font = f;
-                tmp.color = TextPrimary;
-                tmp.alignment = TextAlignmentOptions.Center;
-                tmp.fontStyle = FontStyles.Bold;
             }
+
+            var uiFont = GetUiFont();
+            if (tmp.font == null && uiFont != null) tmp.font = uiFont;
             tmp.gameObject.SetActive(true);
+            tmp.raycastTarget = false;
+            tmp.color = TextPrimary;
+            tmp.alignment = TextAlignmentOptions.Center;
+            tmp.fontStyle = FontStyles.Bold;
             tmp.enableAutoSizing = true;
             tmp.fontSizeMin = 10f;
             tmp.fontSizeMax = 20f;
-            tmp.text = textLabel;
+            tmp.enableWordWrapping = false;
+            tmp.overflowMode = TextOverflowModes.Ellipsis;
+            tmp.text = textLabel ?? "";
 
-            var cb = clone.GetComponent<ColoredButton>();
-            if (cb != null)
-            {
-                cb.tooltipDescription = tooltip ?? "";
-                try { cb.Text = textLabel; } catch { }
-            }
+            fNameText?.SetValue(cb, tmp);
+            EnsureTooltipWired(clone, cb, panel, tooltip);
+
+            cb.hovered = false;
+            cb.pressed = false;
+            cb.State = ColoredButton.ButtonState.normal;
+            cb.UpdateColor();
             return cb;
         }
 
@@ -284,6 +516,7 @@ namespace JavaFarmer.Plugin.NativeUI
             tmp.fontStyle = style;
             tmp.alignment = align;
             tmp.enableWordWrapping = true;
+            tmp.raycastTarget = false;
             return tmp;
         }
 
@@ -420,9 +653,7 @@ namespace JavaFarmer.Plugin.NativeUI
         public static void SetButtonHighlight(ColoredButton cb, bool active, Color? activeColor = null)
         {
             if (cb == null) return;
-            var img = cb.GetComponent<Image>();
-            if (img != null)
-                img.color = active ? (activeColor ?? AccentBlue) : new Color(0.20f, 0.23f, 0.28f, 1f);
+            cb.NormalColor = active ? (activeColor ?? AccentBlue) : DefaultButtonColor;
         }
 
         private static string SanitizeName(string s)

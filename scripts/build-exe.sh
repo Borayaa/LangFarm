@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Builds dist/JavaFarmer.exe: one Windows exe that holds the whole game with BepInEx and JavaFarmer.
+# Builds dist/JavaFarmer.exe: ONE single self-extracting Windows .exe that holds the entire game,
+# BepInEx 5, the compiled JavaFarmer mod, and (when studios/ is present or --studios-dir is set)
+# portable VS Code (+ all 13 official language extensions), portable RStudio Desktop,
+# portable R + tidyverse (DBI, RSQLite, jsonlite), and portable Beekeeper Studio for 100% offline use.
 #
-#   scripts/build-exe.sh [--skip-package]
+#   scripts/build-exe.sh [--skip-package] [--studios-dir <dir>] [--require-studios]
 #
 # Steps: package.sh (current mod) -> fresh copy of the game files in a temp folder -> install.sh
-# (official BepInEx 5.4.23.6 + dist/) -> manifest + zip -> Go launcher (src/JavaFarmer.Launcher)
+# (official BepInEx 5.4.23.6 + dist/) -> bundle portable studios/ (VS Code + 13 ext, RStudio,
+# portable R + tidyverse, Beekeeper Studio) -> manifest + zip -> Go launcher (src/JavaFarmer.Launcher)
 # -> launcher + zip + trailer = dist/JavaFarmer.exe.
 #
 # The game files are read from the repo root (or GAME_DIR). Requirements: bash, go >= 1.23,
@@ -21,19 +25,38 @@ GAME_SRC="${GAME_DIR:-$ROOT}"
 GAME_SRC="${GAME_SRC%/}"
 DIST_ROOT="${DIST_DIR:-$ROOT/dist}"
 export DIST_DIR="$DIST_ROOT"
-EXE_NAME="${EXE_NAME:-LangFarm.exe}"
+EXE_NAME="${EXE_NAME:-JavaFarmer.exe}"
 OUT="$DIST_ROOT/$EXE_NAME"
 VERSION="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' "$ROOT/src/JavaFarmer.Plugin/JavaFarmer.Plugin.csproj" | head -n1)"
 VERSION="${VERSION:-0.0.0}"
 SKIP_PACKAGE=0
+STUDIOS_SRC="${STUDIOS_DIR:-}"
+REQUIRE_STUDIOS=0
 
-for arg in "$@"; do
-  case "$arg" in
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --skip-package) SKIP_PACKAGE=1 ;;
-    -h|--help) sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "unknown option: $arg" >&2; exit 2 ;;
+    --studios-dir) shift; STUDIOS_SRC="$1" ;;
+    --require-studios) REQUIRE_STUDIOS=1 ;;
+    -h|--help) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
+  shift
 done
+
+# Auto-detect studios/ folder containing portable VS Code (+13 ext), RStudio, R + tidyverse, Beekeeper
+if [[ -z "$STUDIOS_SRC" ]]; then
+  if [[ -d "$ROOT/studios" ]]; then
+    STUDIOS_SRC="$ROOT/studios"
+  elif [[ -d "$ROOT/scripts/studios" ]]; then
+    STUDIOS_SRC="$ROOT/scripts/studios"
+  fi
+fi
+
+if [[ $REQUIRE_STUDIOS -eq 1 && ( -z "$STUDIOS_SRC" || ! -d "$STUDIOS_SRC" ) ]]; then
+  echo "error: portable studios directory not found. Run scripts/setup-studios.ps1 first or pass --studios-dir <dir>." >&2
+  exit 1
+fi
 
 # Game files copied into the exe. Nothing else from the game folder is used.
 GAME_FILES=(TheFarmerWasReplaced.exe UnityPlayer.dll UnityCrashHandler64.exe TheFarmerWasReplaced_Data MonoBleedingEdge D3D12)
@@ -82,6 +105,18 @@ echo "==> Installing BepInEx + JavaFarmer into the staged copy"
 "$ROOT/scripts/install.sh" "$STAGE" | sed -n '1,/^JavaFarmer is installed/p'
 [[ -f "$STAGE/BepInEx/core/BepInEx.dll" && -f "$STAGE/winhttp.dll" ]] || { echo "error: BepInEx was not installed" >&2; exit 1; }
 
+PLUGIN_STAGE="$STAGE/BepInEx/plugins/JavaFarmer"
+[[ -f "$ROOT/scripts/setup-studios.ps1" ]] && cp "$ROOT/scripts/setup-studios.ps1" "$PLUGIN_STAGE/setup-studios.ps1"
+[[ -f "$ROOT/scripts/setup-studios.sh" ]] && cp "$ROOT/scripts/setup-studios.sh" "$PLUGIN_STAGE/setup-studios.sh"
+
+if [[ -n "$STUDIOS_SRC" && -d "$STUDIOS_SRC" ]]; then
+  echo "==> Bundling offline portable studios (VS Code + 13 extensions, RStudio, R + tidyverse, Beekeeper Studio) from $STUDIOS_SRC"
+  mkdir -p "$PLUGIN_STAGE/studios"
+  cp -R "$STUDIOS_SRC"/. "$PLUGIN_STAGE/studios/"
+else
+  echo "==> Note: no portable studios/ folder found; run scripts/setup-studios.ps1 before build-exe.sh (or use scripts/build-offline-exe.ps1 on Windows) to embed VS Code, RStudio + tidyverse, and Beekeeper Studio inside the single .exe."
+fi
+
 WINDRES="$(command -v llvm-windres || command -v x86_64-w64-mingw32-windres || true)"
 if [[ -n "$WINDRES" ]]; then
   echo "==> Adding the game icon and version info ($(basename "$WINDRES"))"
@@ -114,7 +149,7 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "FileDescription", "The Farmer Was Replaced with JavaFarmer"
+      VALUE "FileDescription", "The Farmer Was Replaced with JavaFarmer + Offline Studios"
       VALUE "FileVersion", "$VERSION"
       VALUE "InternalName", "JavaFarmer"
       VALUE "OriginalFilename", "$EXE_NAME"
@@ -137,7 +172,7 @@ echo "==> Building the launcher (windows/amd64)"
 (cd "$LAUNCHER" && env CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false \
   -ldflags "-s -w -H=windowsgui -buildid=" -o "$WORK/launcher.exe" .)
 
-echo "==> Packing"
+echo "==> Packing everything into ONE single .exe ($OUT)"
 mkdir -p "$DIST_ROOT"
 (cd "$LAUNCHER" && host_go run ./cmd/jfpack -stage "$STAGE" -launcher "$WORK/launcher.exe" -out "$OUT" \
   -release "$VERSION" -mtime "${SOURCE_DATE_EPOCH:-1577836800}")

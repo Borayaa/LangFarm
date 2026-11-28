@@ -34,6 +34,10 @@ namespace JavaFarmer.Plugin
         private static ColoredButton applyButton;
         private static ColoredButton languageButton;
         private static ColoredButton autoCloseButton;
+        private static ColoredButton autoFormatButton;
+        private static ColoredButton studioEmbedButton;
+        private static ColoredButton studioSyncButton;
+        private static ColoredButton installStudiosButton;
         private static readonly Dictionary<string, ColoredButton> extensionButtons = new Dictionary<string, ColoredButton>();
         private static string pendingLanguage;
         private static readonly Dictionary<string, bool> pendingExtensions = new Dictionary<string, bool>();
@@ -54,6 +58,10 @@ namespace JavaFarmer.Plugin
             applyButton = null;
             languageButton = null;
             autoCloseButton = null;
+            autoFormatButton = null;
+            studioEmbedButton = null;
+            studioSyncButton = null;
+            installStudiosButton = null;
             extensionButtons.Clear();
             titlePage = Field<GameObject>(m, "titlePage");
             var options = Field<OptionMenu>(m, "options");
@@ -194,8 +202,20 @@ namespace JavaFarmer.Plugin
                 "rename a file to main.java, utils.rs or bot.py to change it. Changing the default never changes your existing files.",
                 "for new files and the docs; a file's extension (main.java, bot.py) sets its own language", CycleLanguage);
             autoCloseButton = AddRow(rowPrefab, container, "auto-close brackets",
-                "Automatically inserts matching ), }, ], \" and ' when typing (, {, [, \" or ', and deletes the matching closer when backspacing the opener, in every code window and the VS Code screen [F6]. Applies immediately.",
+                "Automatically inserts matching ), }, ], \" and ' when typing (, {, [, \" or ', and deletes the matching closer when backspacing the opener in every code window. Applies immediately.",
                 "auto-pair and auto-delete (), {}, [], \"\" and '' in all code editors", ToggleAutoClosePairs);
+            autoFormatButton = AddRow(rowPrefab, container, "format on save",
+                "Automatically formats .java, .R, and .sql code files cleanly whenever the game saves. Applies immediately.",
+                "auto-indent .java, .R, and .sql scripts on save", ToggleAutoFormatOnSave);
+            studioEmbedButton = AddRow(rowPrefab, container, "studio embed mode",
+                "Controls how real VS Code, RStudio Desktop, and Beekeeper Studio attach to the game screen: Docked Overlay (recommended), Native Child (SetParent), or Pop-Out Window.",
+                "how embedded VS Code, RStudio + tidyverse, and Beekeeper attach", CycleStudioEmbedMode);
+            studioSyncButton = AddRow(rowPrefab, container, "studio sync interval",
+                "How often live farm.sqlite and CSV/JSON exports refresh automatically while a studio screen is open (3s, 5s, 10s, or Manual).",
+                "live farm.sqlite + CSV/JSON refresh rate while a studio is open", CycleStudioSyncInterval);
+            installStudiosButton = AddRow(rowPrefab, container, "install studios + tidyverse",
+                "Launches the portable studio installer for VS Code (all 13 language extensions), RStudio Desktop, R + tidyverse, and Beekeeper Studio.",
+                "install portable VS Code, RStudio + tidyverse & Beekeeper Studio", LaunchStudioInstaller);
             foreach (var ext in ExtensionRegistry.All)
             {
                 var e = ext;
@@ -304,6 +324,38 @@ namespace JavaFarmer.Plugin
             Refresh();
         }
 
+        private static void ToggleAutoFormatOnSave()
+        {
+            Editor.EditorSettings.AutoFormatOnSave = !Editor.EditorSettings.AutoFormatOnSave;
+            Refresh();
+        }
+
+        private static void CycleStudioEmbedMode()
+        {
+            var cur = NativeUI.NativeStudioHost.CurrentEmbedMode;
+            var next = cur == NativeUI.StudioEmbedMode.DockedOverlay
+                ? NativeUI.StudioEmbedMode.NativeChild
+                : cur == NativeUI.StudioEmbedMode.NativeChild
+                    ? NativeUI.StudioEmbedMode.PopOut
+                    : NativeUI.StudioEmbedMode.DockedOverlay;
+            NativeUI.NativeStudioHost.ConfigureEmbedMode(next);
+            Refresh();
+        }
+
+        private static void CycleStudioSyncInterval()
+        {
+            float cur = NativeUI.StudioWorkspaceSync.AutoSyncSeconds;
+            float next = cur <= 0f ? 3f : cur <= 3.5f ? 5f : cur <= 6f ? 10f : 0f;
+            NativeUI.StudioWorkspaceSync.AutoSyncSeconds = next;
+            try { NativeUI.StudioWorkspaceSync.SaveAutoSyncSeconds?.Invoke(next); } catch { }
+            Refresh();
+        }
+
+        private static void LaunchStudioInstaller()
+        {
+            NativeUI.NativeStudioHost.LaunchStudioInstallerExternal();
+        }
+
         private static void ToggleExtension(string id)
         {
             pendingExtensions[id] = !(pendingExtensions.TryGetValue(id, out var on) && on);
@@ -320,6 +372,19 @@ namespace JavaFarmer.Plugin
         {
             if (languageButton != null) languageButton.Text = NameOf(pendingLanguage) + (pendingLanguage != ActiveLanguage.Id ? " *" : "");
             if (autoCloseButton != null) autoCloseButton.Text = Editor.EditorSettings.AutoClosePairs ? "Enabled" : "Disabled";
+            if (autoFormatButton != null) autoFormatButton.Text = Editor.EditorSettings.AutoFormatOnSave ? "Enabled" : "Disabled";
+            if (studioEmbedButton != null)
+            {
+                var m = NativeUI.NativeStudioHost.CurrentEmbedMode;
+                studioEmbedButton.Text = m == NativeUI.StudioEmbedMode.DockedOverlay ? "Docked"
+                    : m == NativeUI.StudioEmbedMode.NativeChild ? "Child" : "Pop-Out";
+            }
+            if (studioSyncButton != null)
+            {
+                float sec = NativeUI.StudioWorkspaceSync.AutoSyncSeconds;
+                studioSyncButton.Text = sec <= 0f ? "Manual" : ((int)Math.Round(sec)) + "s";
+            }
+            if (installStudiosButton != null) installStudiosButton.Text = "Run Installer";
             foreach (var kv in extensionButtons)
             {
                 bool on = pendingExtensions.TryGetValue(kv.Key, out var v) && v;

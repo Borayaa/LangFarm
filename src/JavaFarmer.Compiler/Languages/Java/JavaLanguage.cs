@@ -11,8 +11,17 @@ namespace JavaFarmer.Compiler
     /// </summary>
     public sealed class JavaLanguage : LanguageBase, IPrinterDiagnostics, ISignatureProvider
     {
-        /// <summary>Text of a new, empty code window (v1 plugin EditorSupport.NewFileTemplate).</summary>
-        public const string Template = "void main() {\n\t\n}";
+        /// <summary>Starter template for new Java farm scripts.</summary>
+        public const string Template =
+            "// Java Farm Script (supports OOP, Optional, StringBuilder, Streams, FarmDB & RBridge)\n" +
+            "void main() {\n" +
+            "\twhile (true) {\n" +
+            "\t\tif (canHarvest()) {\n" +
+            "\t\t\tharvest();\n" +
+            "\t\t}\n" +
+            "\t\tmove(North);\n" +
+            "\t}\n" +
+            "}";
         /// <summary>Name of the API reference file written next to the saves (v1 plugin ApiStubWriter.FileName).</summary>
         public const string StubFileName = "JavaFarmerApi.java";
 

@@ -55,13 +55,15 @@ namespace JavaFarmer.Compiler
         public override string NewFileTemplate(string fileName, out int caret)
         {
             string tmpl =
-                "-- Live SQLite query against The Farmer Was Replaced game data\n" +
-                "-- Carrot planting costs (2 Hay + 2 Wood) vs your live inventory:\n" +
-                "SELECT c.name AS crop, p.resource_name, p.cost_amount, r.amount AS owned\n" +
-                "FROM crops c\n" +
-                "JOIN planting_costs p ON c.id = p.crop_id\n" +
-                "JOIN player_resources r ON p.resource_name = r.resource_name\n" +
-                "WHERE c.name = 'Carrot';\n";
+                "-- Live SQLite query (WITH CTE + Window Functions against farm.sqlite)\n" +
+                "WITH ranked_tiles AS (\n" +
+                "    SELECT x, y, crop_id, growth_pct, water_level,\n" +
+                "           ROW_NUMBER() OVER (PARTITION BY crop_id ORDER BY growth_pct DESC) AS rn\n" +
+                "    FROM farm_tiles\n" +
+                ")\n" +
+                "SELECT x, y, crop_id, growth_pct, water_level, rn\n" +
+                "FROM ranked_tiles\n" +
+                "WHERE rn <= 5;\n";
             caret = tmpl.Length;
             return tmpl;
         }

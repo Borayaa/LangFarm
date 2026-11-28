@@ -1,7 +1,7 @@
 // Multi-Language Info / Docs Window Picker for JavaFarmer.Plugin
 // Uses the game's OWN native Back button system inside DocsWindow: clones the DocsWindow Back
 // ColoredButton right beside the Back button (zero floating IMGUI windows) so players can switch
-// documentation language independently of ActiveLanguage.Id (also cycles on F9).
+// documentation language independently of ActiveLanguage.Id via the native button.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -28,8 +28,6 @@ namespace JavaFarmer.Plugin
         public static string SelectedDocsLanguageId { get; private set; } = null;
 
         public static event Action<string> DocsLanguageChanged;
-
-        public KeyCode CycleKey = KeyCode.F9;
 
         private sealed class TrackedDocs
         {
@@ -168,12 +166,6 @@ namespace JavaFarmer.Plugin
 
         private void Update()
         {
-            if (Input.GetKeyDown(CycleKey))
-            {
-                bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
-                CycleDocsLanguage(resetToAuto: shift);
-            }
-
             if (Time.unscaledTime >= nextScanTime)
             {
                 nextScanTime = Time.unscaledTime + 0.5f;
@@ -213,7 +205,7 @@ namespace JavaFarmer.Plugin
                 parent,
                 NativeButtonName,
                 CurrentButtonLabel(),
-                "Info Window Language (click to cycle; Shift+click for Auto) [F9]",
+                "Info Window Language (click to cycle; Shift+click for Auto)",
                 () =>
                 {
                     bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
@@ -222,7 +214,7 @@ namespace JavaFarmer.Plugin
 
             if (cloned == null) return;
 
-            // Place right beside the Back button using the parent's layout system (or sibling RectTransform offset)
+            // Place right beside the Back / Table-of-Contents button using the parent's layout system (or pivot-safe offset)
             cloned.transform.SetSiblingIndex(backBtnGo.transform.GetSiblingIndex() + 1);
 
             var hlg = parent.GetComponent<HorizontalLayoutGroup>();
@@ -231,24 +223,45 @@ namespace JavaFarmer.Plugin
 
             if (rt != null && backRt != null)
             {
-                float targetW = Mathf.Max(backRt.rect.width, 92f);
+                float backW = backRt.rect.width > 0f ? backRt.rect.width : Mathf.Abs(backRt.sizeDelta.x);
+                float backH = backRt.rect.height > 0f ? backRt.rect.height : Mathf.Abs(backRt.sizeDelta.y);
+                float targetW = Mathf.Max(backW, 96f);
                 if (hlg == null)
                 {
                     rt.anchorMin = backRt.anchorMin;
                     rt.anchorMax = backRt.anchorMax;
                     rt.pivot = backRt.pivot;
-                    rt.sizeDelta = new Vector2(targetW, backRt.sizeDelta.y > 0f ? backRt.sizeDelta.y : backRt.rect.height);
-                    float backWidth = backRt.rect.width > 0f ? backRt.rect.width : backRt.sizeDelta.x;
-                    float dir = backRt.anchoredPosition.x > 0f ? -1f : 1f;
-                    rt.anchoredPosition = new Vector2(backRt.anchoredPosition.x + dir * (backWidth + 8f), backRt.anchoredPosition.y);
+                    rt.localScale = backRt.localScale;
+                    rt.sizeDelta = new Vector2(targetW, backH > 0f ? backH : 32f);
+
+                    // Top-left header (Back/ToC sits on the left): expand rightward (+1); right-aligned header: leftward (-1)
+                    float dir = backRt.anchorMin.x <= 0.5f ? 1f : -1f;
+                    const float gap = 6f;
+                    float newX = dir > 0f
+                        ? backRt.anchoredPosition.x + (1f - backRt.pivot.x) * backW + gap + rt.pivot.x * targetW
+                        : backRt.anchoredPosition.x - backRt.pivot.x * backW - gap - (1f - rt.pivot.x) * targetW;
+                    rt.anchoredPosition = new Vector2(newX, backRt.anchoredPosition.y);
                 }
                 else
                 {
                     var le = cloned.GetComponent<LayoutElement>() ?? cloned.gameObject.AddComponent<LayoutElement>();
-                    le.minWidth = 84f;
+                    le.minWidth = 88f;
                     le.preferredWidth = targetW;
                 }
             }
+
+            // Mirror DocsWindow's Window.disableOnMinimize list so minimizing hides the language button cleanly too
+            try
+            {
+                var win = docsComp.GetComponent<Window>() ?? docsComp.GetComponentInParent<Window>();
+                if (win != null && win.disableOnMinimize != null &&
+                    win.disableOnMinimize.Contains(backBtnGo) &&
+                    !win.disableOnMinimize.Contains(cloned.gameObject))
+                {
+                    win.disableOnMinimize.Add(cloned.gameObject);
+                }
+            }
+            catch { }
 
             if (tracked != null) tracked.LangButton = cloned;
             UpdateButtonVisual(cloned);
@@ -257,37 +270,65 @@ namespace JavaFarmer.Plugin
         private static GameObject FindBackButtonInDocsWindow(Transform root)
         {
             if (root == null) return null;
-            var buttons = root.GetComponentsInChildren<Button>(true);
-            // 1. Prefer an explicit Back button by name
-            foreach (var b in buttons)
-            {
-                if (b == null || b.name == NativeButtonName) continue;
-                if (b.name.IndexOf("Back", StringComparison.OrdinalIgnoreCase) >= 0)
-                    return b.gameObject;
-            }
-            // 2. Fallback: ColoredButton whose text or tooltip mentions "back" or "<"
-            foreach (var cb in root.GetComponentsInChildren<ColoredButton>(true))
+            var coloredButtons = root.GetComponentsInChildren<ColoredButton>(true);
+
+            // 1. Exact DocsWindow Table-of-Contents / Back button by tooltip key (verified in game.md: button_tooltip_table_of_contents)
+            foreach (var cb in coloredButtons)
             {
                 if (cb == null || cb.name == NativeButtonName) continue;
                 string tip = cb.tooltipDescription ?? "";
-                if (tip.IndexOf("back", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (tip.IndexOf("table_of_contents", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    tip.IndexOf("back", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    tip.IndexOf("home", StringComparison.OrdinalIgnoreCase) >= 0)
                     return cb.gameObject;
             }
-            // 3. Fallback: topmost ColoredButton in the window header
-            ColoredButton topMost = null;
-            float bestY = float.MinValue;
-            foreach (var cb in root.GetComponentsInChildren<ColoredButton>(true))
+
+            // 2. Exact DocsWindow GotoHome / Back persistent listener on ColoredButton's inner Button
+            foreach (var cb in coloredButtons)
             {
                 if (cb == null || cb.name == NativeButtonName) continue;
-                if (cb.name.IndexOf("Close", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                var rt = cb.GetComponent<RectTransform>();
-                if (rt != null && rt.position.y > bestY)
+                var innerBtn = NativeUiFactory.GetInnerButton(cb) ?? cb.GetComponentInChildren<Button>(true);
+                if (innerBtn == null) continue;
+                int count = innerBtn.onClick.GetPersistentEventCount();
+                for (int i = 0; i < count; i++)
                 {
-                    bestY = rt.position.y;
-                    topMost = cb;
+                    string m = innerBtn.onClick.GetPersistentMethodName(i) ?? "";
+                    if (m.Equals("GotoHome", StringComparison.OrdinalIgnoreCase) ||
+                        m.IndexOf("Back", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return cb.gameObject;
                 }
             }
-            return topMost != null ? topMost.gameObject : null;
+
+            // 3. Explicit Back / Home / TOC button by GameObject name
+            foreach (var cb in coloredButtons)
+            {
+                if (cb == null || cb.name == NativeButtonName) continue;
+                if (cb.name.IndexOf("Back", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cb.name.IndexOf("Home", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cb.name.IndexOf("TOC", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return cb.gameObject;
+            }
+
+            // 4. Fallback: leftmost non-Close, non-Minimize ColoredButton in the DocsWindow header
+            ColoredButton best = null;
+            float bestX = float.MaxValue;
+            foreach (var cb in coloredButtons)
+            {
+                if (cb == null || cb.name == NativeButtonName) continue;
+                string tip = cb.tooltipDescription ?? "";
+                if (cb.name.IndexOf("Close", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cb.name.IndexOf("Min", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    tip.IndexOf("close", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    tip.IndexOf("minimize", StringComparison.OrdinalIgnoreCase) >= 0)
+                    continue;
+                var rt = cb.GetComponent<RectTransform>();
+                if (rt != null && rt.position.x < bestX)
+                {
+                    bestX = rt.position.x;
+                    best = cb;
+                }
+            }
+            return best != null ? best.gameObject : null;
         }
 
         private static Transform FindChildRecursive(Transform root, string name)
@@ -323,7 +364,7 @@ namespace JavaFarmer.Plugin
                 cb.Text = label;
                 var tmp = cb.GetComponentInChildren<TextMeshProUGUI>(true);
                 if (tmp != null) tmp.text = label;
-                cb.tooltipDescription = "Info Window Language: " + label + "\nClick to cycle language (Shift+click for Auto) [F9]";
+                cb.tooltipDescription = "Info Window Language: " + label + "\nClick to cycle language (Shift+click for Auto)";
             }
             catch { }
         }

@@ -168,7 +168,21 @@ namespace JavaFarmer.Plugin
                 }
                 var files = new List<CodeFile>();
                 foreach (var cw in workspace.codeWindows.Values)
-                    if (!ReferenceEquals(cw, null)) files.Add(new CodeFile(cw.fileName, FileLanguages.ExtensionOf(cw.fileName), cw.CodeInput.text));
+                {
+                    if (ReferenceEquals(cw, null)) continue;
+                    string ext = FileLanguages.ExtensionOf(cw.fileName);
+                    string text = cw.CodeInput != null ? (cw.CodeInput.text ?? "") : "";
+                    if (Editor.EditorSettings.AutoFormatOnSave)
+                    {
+                        string formatted = Editor.CodeFormatter.FormatByExtension(text, ext);
+                        if (!string.Equals(formatted, text, StringComparison.Ordinal))
+                        {
+                            text = formatted;
+                            try { if (cw.CodeInput != null) cw.CodeInput.text = formatted; } catch { }
+                        }
+                    }
+                    files.Add(new CodeFile(cw.fileName, ext, text));
+                }
                 WriteCodeFiles(files, workspace.openWindows.Keys.ToList(), savePath, backupPath, writeSafelyGame);
                 var builtins = new FileInfo(Path.Combine(savePath, "__builtins__.py"));
                 if (!builtins.Exists)

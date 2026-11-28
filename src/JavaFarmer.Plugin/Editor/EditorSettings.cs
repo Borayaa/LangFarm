@@ -27,9 +27,12 @@ namespace JavaFarmer.Plugin.Editor
     {
         public const string Section = "Editor";
         public const string AutoCloseKey = "AutoClosePairs";
+        public const string AutoFormatKey = "AutoFormatOnSave";
 
         private static Action<bool> persistAutoClose;
+        private static Action<bool> persistAutoFormat;
         private static bool autoClosePairs = true;
+        private static bool autoFormatOnSave = false;
 
         public static bool AutoClosePairs
         {
@@ -41,10 +44,30 @@ namespace JavaFarmer.Plugin.Editor
             }
         }
 
+        public static bool AutoFormatOnSave
+        {
+            get => autoFormatOnSave;
+            set
+            {
+                autoFormatOnSave = value;
+                try { persistAutoFormat?.Invoke(value); } catch { }
+            }
+        }
+
         public static void Initialize(bool configuredAutoClose, Action<bool> saveAutoClose)
         {
             persistAutoClose = saveAutoClose;
             autoClosePairs = configuredAutoClose;
+        }
+
+        public static void Initialize(
+            bool configuredAutoClose, Action<bool> saveAutoClose,
+            bool configuredAutoFormat, Action<bool> saveAutoFormat)
+        {
+            persistAutoClose = saveAutoClose;
+            autoClosePairs = configuredAutoClose;
+            persistAutoFormat = saveAutoFormat;
+            autoFormatOnSave = configuredAutoFormat;
         }
 
         public static readonly IReadOnlyList<VsCodeExtensionEntry> BundledExtensions = new List<VsCodeExtensionEntry>

@@ -157,6 +157,9 @@ namespace JavaFarmer.Plugin
                 new PatchSpec { Name = "Menu.ChooseSave",
                     Target = () => AccessTools.Method(typeof(Menu), nameof(Menu.ChooseSave), Type.EmptyTypes),
                     Postfix = M(nameof(GamePatches.MenuHideModsPostfix)) },
+                new PatchSpec { Name = "InputBoss.Update", HeadlessUnsafe = true,
+                    Target = () => AccessTools.Method(typeof(InputBoss), "Update", Type.EmptyTypes),
+                    Prefix = M(nameof(GamePatches.InputBossUpdatePrefix)) },
             };
             // Saver's ".py" checks (Load, WriteCodeFiles cleanup): any code file of a known extension
             var sites = SaveFiles.ExtensionCheckSites();
@@ -334,17 +337,25 @@ namespace JavaFarmer.Plugin
                 LogOnce("ParsePrefix", e);
                 return true;
             }
+            string diagFileName = !ReferenceEquals(f, null) && !string.IsNullOrEmpty(f.fileName)
+                ? f.fileName + FileLanguages.ExtensionOf(f.fileName)
+                : null;
             try
             {
                 __result = JavaParseBridge.Parse(java, f, others, lang.Id == "java" ? null : lang, otherLanguages);
+                if (diagFileName != null) NativeUI.StudioBridgeService.ClearDiagnostic(diagFileName);
             }
-            catch (ParseException)
+            catch (ParseException pex)
             {
+                if (diagFileName != null)
+                    NativeUI.StudioBridgeService.ReportDiagnostic(diagFileName, Math.Max(1, pex.line + 1), 1, pex.Message, "error");
                 throw;
             }
             catch (Exception e)
             {
                 Log.Error("JavaFarmer parse failed", e);
+                if (diagFileName != null)
+                    NativeUI.StudioBridgeService.ReportDiagnostic(diagFileName, 1, 1, "internal JavaFarmer error: " + e.Message, "error");
                 throw new ParseException(JavaParseBridge.FormatMessage("internal JavaFarmer error: " + e.Message), 0, 0);
             }
             return false;
@@ -1487,6 +1498,11 @@ namespace JavaFarmer.Plugin
             {
                 LogOnce("MenuHideModsPostfix", e);
             }
+        }
+
+        public static bool InputBossUpdatePrefix()
+        {
+            return NativeUI.NativeStudioHost.ActiveScreen == NativeUI.StudioScreenKind.None;
         }
     }
 }
