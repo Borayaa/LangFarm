@@ -1,13 +1,7 @@
 // Win32 Native Window Embedder for Real External VS Code, RStudio, and Beekeeper Studio
-// Launches the real desktop applications pointed at the active game save folder / farm.sqlite / .Rproj
-// and embeds their OS window directly inside The Farmer Was Replaced's screen below our native top bar.
-//
-// Supports 3 live modes (switchable from the in-game top bar):
-//   - DockedOverlay (default): Borderless WS_POPUP owned by Unity's HWND via GWLP_HWNDPARENT and tracked
-//     pixel-for-pixel below the 42px Unity top bar. Gives 100% hardware-accelerated Chromium/Electron/Qt
-//     rendering with zero white-screen or keyboard focus bugs.
-//   - NativeChild: True Win32 SetParent(childHwnd, gameHwnd) with WS_CHILD style.
-//   - PopOut: Restores full native OS titlebar & resizable frame for multi-monitor workflows.
+// Launches the bundled portable (or installed) real desktop applications pointed at the active
+// game save folder / farm.sqlite / .Rproj and embeds their OS window seamlessly flush below our
+// 44px native Unity top bar — with zero Windows border chrome and zero Windows 11 corner gaps.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -87,7 +81,45 @@ namespace JavaFarmer.Plugin.NativeUI
         public bool IsLaunching(StudioScreenKind kind)
         {
             return sessions.TryGetValue(kind, out var s) && !IsValidWindow(s.Hwnd) &&
-                   Time.unscaledTime - s.LaunchTime < 25f;
+                   Time.unscaledTime - s.LaunchTime < 35f;
+        }
+
+        /// <summary>Returns smooth real-time progress (0..1) and step description while launching or docked.</summary>
+        public void GetLaunchProgress(StudioScreenKind kind, out float progress01, out string step)
+        {
+            string name = StudioWorkspaceSync.StudioDisplayName(kind);
+            if (sessions.TryGetValue(kind, out var s))
+            {
+                if (IsValidWindow(s.Hwnd))
+                {
+                    progress01 = 1f;
+                    step = s.AppliedMode == StudioEmbedMode.PopOut
+                        ? name + " running in Pop-Out window"
+                        : name + " docked and active";
+                    return;
+                }
+                float elapsed = Mathf.Max(0f, Time.unscaledTime - s.LaunchTime);
+                if (elapsed < 35f)
+                {
+                    // Smooth asymptotic curve from 18% -> 94% while Electron/Qt initializes its top-level HWND
+                    progress01 = Mathf.Clamp(0.18f + 0.76f * (1f - Mathf.Exp(-elapsed / 4.2f)), 0.18f, 0.94f);
+                    if (elapsed < 1.2f)
+                        step = "Syncing farm.sqlite (19 tables) & workspace...";
+                    else if (elapsed < 3.5f)
+                        step = "Starting " + name + "...";
+                    else if (elapsed < 10f)
+                        step = "Waiting for " + name + " window to initialize...";
+                    else
+                        step = "Capturing " + name + " window (first launch can take a few seconds)...";
+                    return;
+                }
+                progress01 = 0f;
+                step = name + " opened externally — click Re-Attach to dock it.";
+                return;
+            }
+
+            progress01 = 0f;
+            step = "Ready to launch " + name;
         }
 
         public void EnsureGameWindow()
@@ -115,7 +147,6 @@ namespace JavaFarmer.Plugin.NativeUI
             catch { }
         }
 
-        /// <summary>Automatically switches Exclusive Fullscreen to Borderless Windowed before docking a studio window.</summary>
         private static void EnsureBorderlessIfExclusiveFullscreen()
         {
             try
@@ -129,7 +160,6 @@ namespace JavaFarmer.Plugin.NativeUI
             catch { }
         }
 
-        /// <summary>Closes/detaches existing studio sessions when the player switches to another save slot.</summary>
         public void ResetForSaveSwitch()
         {
             HideAll();
@@ -151,10 +181,6 @@ namespace JavaFarmer.Plugin.NativeUI
             lastAppliedRect = default;
         }
 
-        /// <summary>
-        /// Activates the real desktop studio for <paramref name="kind"/> (launching it if not already running)
-        /// and hides any other studio windows.
-        /// </summary>
         public bool Activate(StudioScreenKind kind, out string message)
         {
             message = "";
@@ -163,7 +189,6 @@ namespace JavaFarmer.Plugin.NativeUI
             EnsureGameWindow();
             currentActive = kind;
 
-            // Hide all other embedded studio windows
             foreach (var kv in sessions)
             {
                 if (kv.Key != kind && IsValidWindow(kv.Value.Hwnd))
@@ -180,10 +205,8 @@ namespace JavaFarmer.Plugin.NativeUI
                 return true;
             }
 
-            // Sync live farm.sqlite + .vscode/extensions.json + .Rproj + farm_queries.sql before launch/focus
             StudioWorkspaceSync.SyncAll(out _);
 
-            // Reuse existing running window if still alive
             if (sessions.TryGetValue(kind, out var existing) && IsValidWindow(existing.Hwnd))
             {
                 if (existing.AppliedMode != embedMode)
@@ -191,7 +214,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 ShowWindow(existing.Hwnd, SW_SHOW);
                 SetForegroundWindow(existing.Hwnd);
                 lastAppliedRect = default;
-                existing.StatusText = StudioWorkspaceSync.StudioDisplayName(kind) + " attached (" + embedMode + ")";
+                existing.StatusText = StudioWorkspaceSync.StudioDisplayName(kind) + " active";
                 message = existing.StatusText;
                 return true;
             }
@@ -199,7 +222,7 @@ namespace JavaFarmer.Plugin.NativeUI
             string exe = StudioWorkspaceSync.FindExecutable(kind);
             if (string.IsNullOrEmpty(exe))
             {
-                message = StudioWorkspaceSync.StudioDisplayName(kind) + " executable not found.";
+                message = StudioWorkspaceSync.StudioDisplayName(kind) + " not bundled in this build.";
                 return false;
             }
 
@@ -224,7 +247,6 @@ namespace JavaFarmer.Plugin.NativeUI
 
             if (!sessions.TryGetValue(currentActive, out var session)) return;
 
-            // 1. If we are waiting for Electron/Qt to create its main top-level window, poll EnumWindows
             if (!IsValidWindow(session.Hwnd))
             {
                 IntPtr found = FindLaunchedStudioWindow(session);
@@ -234,18 +256,16 @@ namespace JavaFarmer.Plugin.NativeUI
                     SaveOriginalStyles(session);
                     ApplyWindowMode(session, embedMode);
                     lastAppliedRect = default;
-                    session.StatusText = StudioWorkspaceSync.StudioDisplayName(session.Kind) + " embedded (" + embedMode + ")";
+                    session.StatusText = StudioWorkspaceSync.StudioDisplayName(session.Kind) + " embedded";
                     Log.Info("Embedded real " + StudioWorkspaceSync.StudioDisplayName(session.Kind) + " HWND=0x" + found.ToString("X"));
                 }
-                else if (Time.unscaledTime - session.LaunchTime > 25f)
+                else if (Time.unscaledTime - session.LaunchTime > 35f)
                 {
-                    session.StatusText = "Launched " + Path.GetFileName(session.ExecutablePath) +
-                        " — if it opened externally, click Re-Attach.";
+                    session.StatusText = "Click Re-Attach if " + StudioWorkspaceSync.StudioDisplayName(session.Kind) + " opened separately.";
                 }
                 return;
             }
 
-            // 2. Keep docked window synced to Unity's exact client rect below the 42px top bar
             if (session.AppliedMode == StudioEmbedMode.PopOut) return;
 
             if (!IsValidWindow(gameHwnd) || IsIconic(gameHwnd))
@@ -258,7 +278,6 @@ namespace JavaFarmer.Plugin.NativeUI
             int clientW = Math.Max(200, clientRect.Right - clientRect.Left);
             int clientH = Math.Max(200, clientRect.Bottom - clientRect.Top);
 
-            // Calibrate Unity logical top-bar height against the actual Windows monitor DPI & Unity pixel height
             float dpiScale = GetWindowDpiScale(gameHwnd);
             float ratioY = Screen.height > 0 ? (float)clientH / Screen.height : 1f;
             float scaledTop = topBarHeightPx * (Mathf.Abs(ratioY - 1f) > 0.05f ? ratioY : dpiScale);
@@ -300,9 +319,19 @@ namespace JavaFarmer.Plugin.NativeUI
         public bool TryReattach(StudioScreenKind kind)
         {
             if (!IsWindowsPlatform) return false;
-            if (!sessions.TryGetValue(kind, out var s)) return false;
+            if (!sessions.TryGetValue(kind, out var s))
+            {
+                string exe = StudioWorkspaceSync.FindExecutable(kind) ?? "";
+                s = new StudioSession
+                {
+                    Kind = kind,
+                    ExecutablePath = exe,
+                    ExpectedExeName = ResolveExpectedProcessExeName(kind, exe),
+                    LaunchTime = Time.unscaledTime
+                };
+                sessions[kind] = s;
+            }
 
-            // Search all visible windows matching the studio's exe name
             s.PreLaunchWindows.Clear();
             IntPtr found = FindLaunchedStudioWindow(s);
             if (IsValidWindow(found))
@@ -311,7 +340,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 SaveOriginalStyles(s);
                 ApplyWindowMode(s, embedMode);
                 lastAppliedRect = default;
-                s.StatusText = StudioWorkspaceSync.StudioDisplayName(kind) + " re-attached (" + embedMode + ")";
+                s.StatusText = StudioWorkspaceSync.StudioDisplayName(kind) + " re-attached";
                 return true;
             }
             return false;
@@ -330,7 +359,7 @@ namespace JavaFarmer.Plugin.NativeUI
                     ExecutablePath = exePath,
                     ExpectedExeName = ResolveExpectedProcessExeName(kind, exePath),
                     LaunchTime = Time.unscaledTime,
-                    StatusText = "Launching real " + StudioWorkspaceSync.StudioDisplayName(kind) + "..."
+                    StatusText = "Starting " + StudioWorkspaceSync.StudioDisplayName(kind) + "..."
                 };
 
                 if (IsWindowsPlatform)
@@ -346,31 +375,36 @@ namespace JavaFarmer.Plugin.NativeUI
                     CreateNoWindow = exePath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
                 };
 
-                // Point portable RStudio directly at bundled offline R + tidyverse library when present
-                if (kind == StudioScreenKind.RStudio && !useShell)
+                if (!useShell)
                 {
-                    string bundledR = StudioWorkspaceSync.GetBundledRHomeDir();
-                    if (!string.IsNullOrEmpty(bundledR))
+                    if (kind == StudioScreenKind.RStudio)
                     {
-                        string rBin = File.Exists(Path.Combine(bundledR, "bin", "x64", "R.exe"))
-                            ? Path.Combine(bundledR, "bin", "x64", "R.exe")
-                            : Path.Combine(bundledR, "bin", "R.exe");
-                        psi.EnvironmentVariables["RSTUDIO_WHICH_R"] = rBin;
-                        psi.EnvironmentVariables["R_HOME"] = bundledR;
+                        string bundledR = StudioWorkspaceSync.GetBundledRHomeDir();
+                        if (!string.IsNullOrEmpty(bundledR))
+                        {
+                            string rBin = File.Exists(Path.Combine(bundledR, "bin", "x64", "R.exe"))
+                                ? Path.Combine(bundledR, "bin", "x64", "R.exe")
+                                : Path.Combine(bundledR, "bin", "R.exe");
+                            psi.EnvironmentVariables["RSTUDIO_WHICH_R"] = rBin;
+                            psi.EnvironmentVariables["R_HOME"] = bundledR;
+                        }
+                        string bundledRLib = StudioWorkspaceSync.GetBundledRLibraryDir();
+                        if (!string.IsNullOrEmpty(bundledRLib))
+                            psi.EnvironmentVariables["R_LIBS_USER"] = bundledRLib;
+
+                        string rsData = StudioWorkspaceSync.GetRStudioDataDir();
+                        psi.EnvironmentVariables["RSTUDIO_CONFIG_HOME"] = rsData;
+                        psi.EnvironmentVariables["RSTUDIO_DATA_HOME"] = rsData;
                     }
-                    string bundledRLib = StudioWorkspaceSync.GetBundledRLibraryDir();
-                    if (!string.IsNullOrEmpty(bundledRLib))
+                    else if (kind == StudioScreenKind.Beekeeper)
                     {
-                        psi.EnvironmentVariables["R_LIBS_USER"] = bundledRLib;
+                        string bkData = StudioWorkspaceSync.GetBeekeeperDataDir();
+                        psi.EnvironmentVariables["PORTABLE_EXECUTABLE_DIR"] = bkData;
                     }
                 }
 
                 session.Process = Process.Start(psi);
                 sessions[kind] = session;
-
-                // Ensure all 13 VS Code language extensions are queued if using a fresh isolated extensions dir
-                if (kind == StudioScreenKind.VSCode)
-                    TryQueueVsCodeExtensionsIfEmpty(exePath);
 
                 Log.Info("Launched real " + StudioWorkspaceSync.StudioDisplayName(kind) + ": \"" + exePath + "\" " + args);
                 message = session.StatusText;
@@ -392,8 +426,6 @@ namespace JavaFarmer.Plugin.NativeUI
                 {
                     string userData = StudioWorkspaceSync.GetVsCodeUserDataDir();
                     string extDir = StudioWorkspaceSync.GetVsCodeExtensionsDir();
-                    // --new-window + dedicated --user-data-dir guarantees a dedicated embeddable VS Code window
-                    // while --extensions-dir loads all installed language extensions (Java, R, SQL, Python, C/C++, C#, Rust, Zig, JS).
                     return string.Format(
                         "--new-window --disable-workspace-trust --user-data-dir \"{0}\" --extensions-dir \"{1}\" \"{2}\"",
                         userData, extDir, saveDir);
@@ -406,26 +438,12 @@ namespace JavaFarmer.Plugin.NativeUI
                 case StudioScreenKind.Beekeeper:
                 {
                     string sqlite = StudioWorkspaceSync.GetSqlitePath();
-                    return "\"" + sqlite + "\"";
+                    string bkData = StudioWorkspaceSync.GetBeekeeperDataDir();
+                    return string.Format("--user-data-dir=\"{0}\" \"{1}\"", bkData, sqlite);
                 }
                 default:
                     return "";
             }
-        }
-
-        private static void TryQueueVsCodeExtensionsIfEmpty(string codeExePath)
-        {
-            // Only log guidance — never make outbound network calls from inside the game process itself
-            // (setup-studios.ps1 pre-installs all 13 official language extensions cleanly outside the game).
-            try
-            {
-                string extDir = StudioWorkspaceSync.GetVsCodeExtensionsDir();
-                if (!Directory.Exists(extDir) || Directory.GetDirectories(extDir).Length == 0)
-                {
-                    Log.Info("VS Code extensions dir is empty (" + extDir + "). Run setup-studios.ps1 to pre-install all 13 official language extensions.");
-                }
-            }
-            catch { }
         }
 
         private static string ResolveExpectedProcessExeName(StudioScreenKind kind, string exePath)
@@ -452,7 +470,6 @@ namespace JavaFarmer.Plugin.NativeUI
                 if (!IsWindowVisible(hWnd)) return true;
                 if (GetWindowTextLength(hWnd) <= 0) return true;
 
-                // Ignore tiny helper/tooltip/splash windows
                 if (!GetWindowRect(hWnd, out RECT r)) return true;
                 if (r.Right - r.Left < 240 || r.Bottom - r.Top < 160) return true;
 
@@ -463,7 +480,6 @@ namespace JavaFarmer.Plugin.NativeUI
                     return false;
                 }
 
-                // Electron (VS Code / Beekeeper / RStudio) frequently spawns a sibling main process
                 string procExe = GetProcessExeName(pid);
                 if (!string.IsNullOrEmpty(procExe) &&
                     (procExe.Equals(expectedExe, StringComparison.OrdinalIgnoreCase) ||
@@ -489,6 +505,16 @@ namespace JavaFarmer.Plugin.NativeUI
             s.StyleSaved = true;
         }
 
+        private static void SetSquareWindowCorners(IntPtr hwnd, bool square)
+        {
+            try
+            {
+                int pref = square ? DWMWCP_DONOTROUND : DWMWCP_DEFAULT;
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
+            }
+            catch { }
+        }
+
         private void ApplyWindowMode(StudioSession s, StudioEmbedMode mode)
         {
             if (!IsWindowsPlatform || !IsValidWindow(s.Hwnd)) return;
@@ -501,6 +527,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 SetWindowLongPtrCompat(s.Hwnd, GWLP_HWNDPARENT, IntPtr.Zero);
                 SetWindowLongPtrCompat(s.Hwnd, GWL_STYLE, s.OriginalStyle);
                 SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, s.OriginalExStyle);
+                SetSquareWindowCorners(s.Hwnd, false);
                 SetWindowPos(s.Hwnd, IntPtr.Zero, 80, 60, 1280, 820,
                     SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOZORDER);
                 s.AppliedMode = StudioEmbedMode.PopOut;
@@ -509,7 +536,12 @@ namespace JavaFarmer.Plugin.NativeUI
             }
 
             long origStyle = s.OriginalStyle.ToInt64();
-            long stripped = origStyle & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+            long stripped = origStyle & ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+            long origEx = s.OriginalExStyle.ToInt64();
+            long strippedEx = origEx & ~(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE);
+
+            SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, new IntPtr(strippedEx));
+            SetSquareWindowCorners(s.Hwnd, true);
 
             if (mode == StudioEmbedMode.NativeChild && IsValidWindow(gameHwnd))
             {
@@ -517,19 +549,18 @@ namespace JavaFarmer.Plugin.NativeUI
                 long childStyle = (stripped & ~WS_POPUP) | WS_CHILD | WS_VISIBLE;
                 SetWindowLongPtrCompat(s.Hwnd, GWL_STYLE, new IntPtr(childStyle));
                 SetParent(s.Hwnd, gameHwnd);
-                SetWindowPos(s.Hwnd, IntPtr.Zero, 0, 42, 800, 600, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                SetWindowPos(s.Hwnd, IntPtr.Zero, 0, 44, 800, 600, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
                 s.AppliedMode = StudioEmbedMode.NativeChild;
                 s.Embedded = true;
             }
             else
             {
-                // DockedOverlay: borderless WS_POPUP owned by gameHwnd — full Chromium/Qt GPU acceleration!
                 SetParent(s.Hwnd, IntPtr.Zero);
                 long popupStyle = (stripped & ~WS_CHILD) | WS_POPUP | WS_VISIBLE;
                 SetWindowLongPtrCompat(s.Hwnd, GWL_STYLE, new IntPtr(popupStyle));
                 if (IsValidWindow(gameHwnd))
                     SetWindowLongPtrCompat(s.Hwnd, GWLP_HWNDPARENT, gameHwnd);
-                SetWindowPos(s.Hwnd, HWND_TOP, 0, 42, 800, 600, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                SetWindowPos(s.Hwnd, HWND_TOP, 0, 44, 800, 600, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
                 s.AppliedMode = StudioEmbedMode.DockedOverlay;
                 s.Embedded = true;
             }
@@ -573,13 +604,9 @@ namespace JavaFarmer.Plugin.NativeUI
                     if (IsValidWindow(s.Hwnd))
                     {
                         if (StudioWorkspaceSync.CloseStudiosOnExit)
-                        {
                             PostMessage(s.Hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-                        }
                         else
-                        {
                             ApplyWindowMode(s, StudioEmbedMode.PopOut);
-                        }
                     }
                 }
                 catch { }
@@ -594,6 +621,8 @@ namespace JavaFarmer.Plugin.NativeUI
         private const int GWLP_HWNDPARENT = -8;
 
         private const long WS_CAPTION = 0x00C00000L;
+        private const long WS_BORDER = 0x00800000L;
+        private const long WS_DLGFRAME = 0x00400000L;
         private const long WS_THICKFRAME = 0x00040000L;
         private const long WS_MINIMIZEBOX = 0x00020000L;
         private const long WS_MAXIMIZEBOX = 0x00010000L;
@@ -601,6 +630,15 @@ namespace JavaFarmer.Plugin.NativeUI
         private const long WS_CHILD = 0x40000000L;
         private const long WS_POPUP = 0x80000000L;
         private const long WS_VISIBLE = 0x10000000L;
+
+        private const long WS_EX_DLGMODALFRAME = 0x00000001L;
+        private const long WS_EX_WINDOWEDGE = 0x00000100L;
+        private const long WS_EX_CLIENTEDGE = 0x00000200L;
+        private const long WS_EX_STATICEDGE = 0x00020000L;
+
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWCP_DEFAULT = 0;
+        private const int DWMWCP_DONOTROUND = 1;
 
         private const int SW_HIDE = 0;
         private const int SW_SHOW = 5;
@@ -641,6 +679,9 @@ namespace JavaFarmer.Plugin.NativeUI
         [DllImport("user32.dll")] private static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
         [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hWnd);
+
+        [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
         [DllImport("user32.dll", EntryPoint = "GetWindowLong")] private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")] private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
@@ -650,8 +691,6 @@ namespace JavaFarmer.Plugin.NativeUI
         [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr hObject);
-
-        [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hWnd);
 
         private static float GetWindowDpiScale(IntPtr hWnd)
         {

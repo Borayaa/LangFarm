@@ -356,13 +356,13 @@ function renderHtml(summary) {
     </div>
 
     <div class="card section">
-      <h2>Build ONE Single Offline <code>.exe</code> (Everything Bundled)</h2>
-      <p>Packages the game, BepInEx 5, JavaFarmer mod, portable VS Code (+ all 13 extensions), portable RStudio Desktop, portable R + <code>tidyverse</code>, and portable Beekeeper Studio into one self-extracting Windows executable:</p>
-      <pre># Windows: build ONE single offline dist\\JavaFarmer.exe with everything inside
+      <h2>All-in-One Single <code>.exe</code> (No Separate Studio Install Required)</h2>
+      <p>Both <code>scripts/build-offline-exe.ps1</code> (Windows) and <code>scripts/build-exe.sh</code> (Linux/macOS cross-build) automatically bundle portable <strong>VS Code (+13 extensions)</strong>, portable <strong>RStudio Desktop + R + tidyverse</strong>, and portable <strong>Beekeeper Studio</strong> straight inside <code>dist/JavaFarmer.exe</code> with a native Windows extraction progress bar on first launch — zero fallback editors, zero manual installers:</p>
+      <pre># Windows: builds ONE all-in-one dist\\JavaFarmer.exe with VS Code, RStudio + tidyverse &amp; Beekeeper ALREADY INSIDE
 powershell -ExecutionPolicy Bypass -File scripts/build-offline-exe.ps1 -GameDir "C:\\Program Files (x86)\\Steam\\steamapps\\common\\The Farmer Was Replaced"
 
-# Linux / macOS cross-build (packs studios/ into dist/JavaFarmer.exe when present)
-GAME_DIR="/path/to/The Farmer Was Replaced" STUDIOS_DIR="./studios" ./scripts/build-exe.sh</pre>
+# Linux / macOS cross-build (auto-fetches all 3 portable Windows studios + 13 VS Code extensions + tidyverse into dist/JavaFarmer.exe)
+GAME_DIR="/path/to/The Farmer Was Replaced" ./scripts/build-exe.sh</pre>
     </div>
   </div>
 </body>

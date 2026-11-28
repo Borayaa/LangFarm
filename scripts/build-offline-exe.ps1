@@ -60,6 +60,9 @@ if ([string]::IsNullOrWhiteSpace($StudiosDir)) {
 }
 Write-Host "==> Step 1/5: Preparing offline portable studios (VS Code + 13 ext, RStudio, R + tidyverse, Beekeeper)..." -ForegroundColor Cyan
 & (Join-Path $Root "scripts\setup-studios.ps1") -TargetDir $StudiosDir -ForcePortableRStudio
+if (-not (Test-Path (Join-Path $StudiosDir "vscode\Code.exe"))) { throw "Portable VS Code missing in $StudiosDir\vscode" }
+if (-not ((Test-Path (Join-Path $StudiosDir "rstudio\rstudio.exe")) -or (Test-Path (Join-Path $StudiosDir "rstudio\bin\rstudio.exe")))) { throw "Portable RStudio missing in $StudiosDir\rstudio" }
+if (-not (Get-ChildItem -Path (Join-Path $StudiosDir "beekeeper") -Filter "*.exe" -ErrorAction SilentlyContinue)) { throw "Portable Beekeeper Studio missing in $StudiosDir\beekeeper" }
 
 # 2. Build JavaFarmer C# mod in Release mode
 $PluginOut = Join-Path $Root "src\JavaFarmer.Plugin\bin\Release\netstandard2.1"

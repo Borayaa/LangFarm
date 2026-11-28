@@ -80,6 +80,34 @@ namespace JavaFarmer.Plugin.NativeUI
             return dir;
         }
 
+        public static string GetRStudioDataDir()
+        {
+            string dir = Path.Combine(PluginDir ?? ".", "studios", "rstudio-data");
+            try { Directory.CreateDirectory(dir); } catch { }
+            return dir;
+        }
+
+        public static string GetBeekeeperDataDir()
+        {
+            string dir = Path.Combine(PluginDir ?? ".", "studios", "beekeeper-data");
+            try { Directory.CreateDirectory(dir); } catch { }
+            return dir;
+        }
+
+        public static bool IsBundledInExe(StudioScreenKind kind)
+        {
+            string exe = FindExecutable(kind);
+            if (string.IsNullOrEmpty(exe)) return false;
+            string studiosRoot = Path.Combine(PluginDir ?? ".", "studios");
+            try
+            {
+                string fullExe = Path.GetFullPath(exe);
+                string fullStudios = Path.GetFullPath(studiosRoot);
+                return fullExe.StartsWith(fullStudios, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
         public static string GetVsCodeExtensionsDir()
         {
             // Prefer bundled pre-installed extensions directory if setup-studios.ps1 populated it

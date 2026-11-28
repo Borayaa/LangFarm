@@ -56,7 +56,18 @@ func run() int {
 		fail(lg, "Another JavaFarmer launcher is busy: %v", err)
 		return 1
 	}
-	st, err := Prepare(base, src, logf)
+	var ui *progressUI
+	if _, serr := os.Lstat(filepath.Join(base, src.trailer.ID())); serr != nil {
+		ui = startProgressUI("Extracting JavaFarmer Studio (First Run)...")
+	}
+	st, err := PrepareWithProgress(base, src, logf, func(pct float64, headline, detail string) {
+		if ui != nil {
+			ui.Update(pct, headline, detail)
+		}
+	})
+	if ui != nil {
+		ui.Close()
+	}
 	unlock()
 	if err != nil {
 		fail(lg, "Cannot prepare the game files in %s:\n%v", base, err)

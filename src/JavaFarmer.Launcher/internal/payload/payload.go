@@ -2,7 +2,9 @@
 //
 //	[launcher PE image][zip archive][trailer]
 //
-// The zip holds the staged game folder plus a manifest (ManifestName) that lists every file
+// The zip holds the staged game folder (including bundled portable VS Code + 13 extensions,
+// portable RStudio + R + tidyverse, and portable Beekeeper Studio under
+// BepInEx/plugins/JavaFarmer/studios/) plus a manifest (ManifestName) that lists every file
 // with its size and SHA-256. The trailer is the last TrailerSize bytes of the exe:
 //
 //	magic (8) | zip offset (uint64 LE) | zip length (uint64 LE) | SHA-256 of the zip (32)
@@ -154,6 +156,12 @@ func (m *Manifest) Validate() error {
 // Key is the case-insensitive lookup key of a path (Windows file names are case-insensitive).
 func Key(p string) string { return strings.ToLower(p) }
 
+// IsStudioAsset reports whether p belongs to the bundled portable studios payload
+// (VS Code + extensions, RStudio, R + tidyverse, Beekeeper Studio).
+func IsStudioAsset(p string) bool {
+	return strings.HasPrefix(Key(p), "bepinex/plugins/javafarmer/studios/")
+}
+
 // IsExecutable reports whether a file is a PE image Windows can load (.exe/.dll).
 func IsExecutable(p string) bool {
 	switch strings.ToLower(path.Ext(p)) {
@@ -164,8 +172,12 @@ func IsExecutable(p string) bool {
 }
 
 // IsCode reports whether a file is checked by SHA-256 on every launch: PE files, config files
-// (.ini, .json, .cfg) and everything under BepInEx/. Other files are checked by size.
+// (.ini, .json, .cfg) and everything under BepInEx/ (except bundled portable studios/, which
+// contain tens of thousands of files and are verified by fast size check after initial extraction).
 func IsCode(p string) bool {
+	if IsStudioAsset(p) {
+		return false
+	}
 	if IsExecutable(p) {
 		return true
 	}
@@ -179,20 +191,32 @@ func IsCode(p string) bool {
 // strictDirs hold only shipped code: any file there that is not in the manifest is removed.
 var strictDirs = []string{"bepinex/core/", "bepinex/plugins/", "bepinex/patchers/", "monobleedingedge/", "thefarmerwasreplaced_data/managed/"}
 
-// keepDirs hold runtime data that is never removed (BepInEx config and caches).
-var keepDirs = []string{"bepinex/config/", "bepinex/cache/"}
+// keepDirs hold runtime data that is never removed (BepInEx config/caches and portable studio user data).
+var keepDirs = []string{
+	"bepinex/config/",
+	"bepinex/cache/",
+	"bepinex/plugins/javafarmer/studios/vscode-data/",
+	"bepinex/plugins/javafarmer/studios/rstudio-data/",
+	"bepinex/plugins/javafarmer/studios/beekeeper-data/",
+	"bepinex/plugins/javafarmer/studios/r-library/",
+}
 
 // ShouldRemoveUnexpected reports whether a file that is not in the manifest must be deleted:
-// executables anywhere, and any file inside a code-only folder.
+// executables outside studio runtime caches, and stray files inside strict code-only folders.
 func ShouldRemoveUnexpected(p string) bool {
-	if IsExecutable(p) {
-		return true
-	}
 	k := Key(p)
+	// Preserve portable studio runtime data (Electron caches, RStudio sessions, Beekeeper SQLite prefs)
 	for _, d := range keepDirs {
 		if strings.HasPrefix(k, d) {
-			return false
+			if strings.HasPrefix(k, "bepinex/plugins/javafarmer/studios/") {
+				return false
+			}
+			// In BepInEx/config and BepInEx/cache, executables are still disallowed
+			return IsExecutable(p)
 		}
+	}
+	if IsExecutable(p) {
+		return true
 	}
 	for _, d := range strictDirs {
 		if strings.HasPrefix(k, d) {
@@ -223,7 +247,8 @@ func LoadManifest(zr *zip.Reader) (*Manifest, map[string]*zip.File, error) {
 	}
 	defer rc.Close()
 	var m Manifest
-	dec := json.NewDecoder(io.LimitReader(rc, 64<<20))
+	// Support large manifests (e.g., 100,000+ bundled VS Code + R + tidyverse + Beekeeper files)
+	dec := json.NewDecoder(io.LimitReader(rc, 256<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&m); err != nil {
 		return nil, nil, fmt.Errorf("manifest: %w", err)
@@ -267,10 +292,22 @@ type BuildOptions struct {
 	ModTime time.Time // timestamp written for every entry (fixed, for reproducible builds)
 }
 
-// BuildZip writes a deterministic zip of the stage folder (sorted entries, fixed times, deflate)
-// with the manifest as the first entry. Symlinks and special files are rejected.
+func shouldStoreUncompressed(rel string) bool {
+	if !IsStudioAsset(rel) {
+		return false
+	}
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".zip", ".7z", ".gz", ".vsix", ".png", ".jpg", ".jpeg", ".woff2", ".pak", ".asar":
+		return true
+	}
+	return false
+}
+
+// BuildZip writes a deterministic zip of the stage folder (sorted entries, fixed times)
+// with the manifest as the first entry. Symlinks inside studios/ are resolved safely.
 func BuildZip(w io.Writer, stage string, opt BuildOptions) (*Manifest, error) {
 	m := &Manifest{Version: ManifestVersion, Name: opt.Name, Release: opt.Release, Exe: opt.Exe}
+	seenKeys := make(map[string]bool)
 	err := filepath.WalkDir(stage, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -278,17 +315,40 @@ func BuildZip(w io.Writer, stage string, opt BuildOptions) (*Manifest, error) {
 		if d.IsDir() {
 			return nil
 		}
-		if !d.Type().IsRegular() {
-			return fmt.Errorf("%s: not a regular file", p)
-		}
 		rel, err := filepath.Rel(stage, p)
 		if err != nil {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+		inStudios := IsStudioAsset(rel)
+
+		if !d.Type().IsRegular() {
+			if d.Type()&fs.ModeSymlink != 0 && inStudios {
+				// Dereference valid regular-file symlinks inside bundled studio packages; skip dangling/dir links
+				fi, serr := os.Stat(p)
+				if serr != nil || !fi.Mode().IsRegular() {
+					return nil
+				}
+			} else {
+				return fmt.Errorf("%s: not a regular file", p)
+			}
+		}
 		if !ValidPath(rel) {
+			if inStudios {
+				// Skip non-Windows-safe fixture names inside third-party VS Code/R packages
+				return nil
+			}
 			return fmt.Errorf("%s: path not allowed in the payload", rel)
 		}
+		k := Key(rel)
+		if seenKeys[k] {
+			if inStudios {
+				return nil
+			}
+			return fmt.Errorf("%s: duplicate case-insensitive path", rel)
+		}
+		seenKeys[k] = true
+
 		sum, n, err := HashFile(p)
 		if err != nil {
 			return err
@@ -310,10 +370,10 @@ func BuildZip(w io.Writer, stage string, opt BuildOptions) (*Manifest, error) {
 
 	zw := zip.NewWriter(w)
 	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
-		return flate.NewWriter(out, flate.BestCompression)
+		return flate.NewWriter(out, flate.DefaultCompression)
 	})
-	add := func(name string, r io.Reader) error {
-		hdr := &zip.FileHeader{Name: name, Method: zip.Deflate, Modified: opt.ModTime.UTC()}
+	add := func(name string, method uint16, r io.Reader) error {
+		hdr := &zip.FileHeader{Name: name, Method: method, Modified: opt.ModTime.UTC()}
 		hdr.SetMode(0o644)
 		fw, err := zw.CreateHeader(hdr)
 		if err != nil {
@@ -322,7 +382,7 @@ func BuildZip(w io.Writer, stage string, opt BuildOptions) (*Manifest, error) {
 		_, err = io.Copy(fw, r)
 		return err
 	}
-	if err := add(ManifestName, bytes.NewReader(mj)); err != nil {
+	if err := add(ManifestName, zip.Deflate, bytes.NewReader(mj)); err != nil {
 		return nil, err
 	}
 	for _, f := range m.Files {
@@ -330,7 +390,11 @@ func BuildZip(w io.Writer, stage string, opt BuildOptions) (*Manifest, error) {
 		if err != nil {
 			return nil, err
 		}
-		err = add(f.Path, fh)
+		method := zip.Deflate
+		if shouldStoreUncompressed(f.Path) {
+			method = zip.Store
+		}
+		err = add(f.Path, method, fh)
 		fh.Close()
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", f.Path, err)

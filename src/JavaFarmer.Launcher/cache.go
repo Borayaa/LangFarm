@@ -15,10 +15,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"javafarmer/launcher/internal/payload"
 )
+
+// ProgressFunc receives live extraction/verification updates (0..100, headline, detail).
+type ProgressFunc func(pct float64, headline, detail string)
 
 // Source is the payload appended to the launcher exe.
 type Source struct {
@@ -62,10 +66,30 @@ func OpenSource(exe string) (*Source, error) {
 func (s *Source) Close() error { return s.file.Close() }
 
 // VerifyPayload checks the SHA-256 of the whole payload against the trailer.
-func (s *Source) VerifyPayload() error {
+func (s *Source) VerifyPayload(onProgress ProgressFunc) error {
 	h := sha256.New()
-	if _, err := io.CopyBuffer(h, io.NewSectionReader(s.file, s.trailer.Offset, s.trailer.Length), make([]byte, 1<<20)); err != nil {
-		return fmt.Errorf("read payload: %w", err)
+	r := io.NewSectionReader(s.file, s.trailer.Offset, s.trailer.Length)
+	buf := make([]byte, 1<<20)
+	var done int64
+	lastReport := time.Now()
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			h.Write(buf[:n])
+			done += int64(n)
+			if onProgress != nil && (time.Since(lastReport) >= 80*time.Millisecond || done >= s.trailer.Length) {
+				lastReport = time.Now()
+				frac := float64(done) / float64(max64(1, s.trailer.Length))
+				onProgress(frac*20.0, "Verifying single-exe package",
+					fmt.Sprintf("%.0f / %.0f MB verified", float64(done)/1e6, float64(s.trailer.Length)/1e6))
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return fmt.Errorf("read payload: %w", rerr)
+		}
 	}
 	if string(h.Sum(nil)) != string(s.trailer.SHA256[:]) {
 		return errors.New("the payload is corrupted (SHA-256 mismatch): download JavaFarmer.exe again")
@@ -140,6 +164,11 @@ var (
 // Prepare makes sure base/<payload id> holds an exact copy of the payload and returns its path.
 // The caller must hold the base lock.
 func Prepare(base string, src *Source, logf func(string, ...any)) (*Stats, error) {
+	return PrepareWithProgress(base, src, logf, nil)
+}
+
+// PrepareWithProgress is Prepare with optional live progress reporting (used by the native Windows splash bar).
+func PrepareWithProgress(base string, src *Source, logf func(string, ...any), onProgress ProgressFunc) (*Stats, error) {
 	start := time.Now()
 	id := src.trailer.ID()
 	dir := filepath.Join(base, id)
@@ -151,22 +180,45 @@ func Prepare(base string, src *Source, logf func(string, ...any)) (*Stats, error
 			}
 		}
 		logf("first run of payload %s: extracting %d files", id, len(src.manifest.Files))
-		if err := extractFresh(base, id, src, logf); err != nil {
+		if err := extractFresh(base, id, src, logf, onProgress); err != nil {
 			return nil, err
 		}
 		st.Extracted = true
 		st.Checked = len(src.manifest.Files)
 		st.Hashed = st.Checked
-	} else if err := verifyDir(dir, src, st, logf); err != nil {
+	} else if err := verifyDir(dir, src, st, logf, onProgress); err != nil {
 		return nil, err
 	}
 	removeOldVersions(base, id, logf)
+	if onProgress != nil {
+		onProgress(100, "Launching The Farmer Was Replaced...", "VS Code (+13 ext), RStudio + tidyverse & Beekeeper Studio are ready")
+	}
 	st.Duration = time.Since(start)
 	return st, nil
 }
 
-func extractFresh(base, id string, src *Source, logf func(string, ...any)) error {
-	if err := src.VerifyPayload(); err != nil {
+func stageLabelForPath(p string) string {
+	k := payload.Key(p)
+	switch {
+	case strings.Contains(k, "/studios/vscode-extensions/"):
+		return "Extracting VS Code (+13 Language Extensions)"
+	case strings.Contains(k, "/studios/vscode/"):
+		return "Extracting Visual Studio Code"
+	case strings.Contains(k, "/studios/rstudio/"):
+		return "Extracting RStudio Desktop"
+	case strings.Contains(k, "/studios/r-library/") || strings.Contains(k, "/studios/r/"):
+		return "Extracting Portable R + tidyverse"
+	case strings.Contains(k, "/studios/beekeeper/"):
+		return "Extracting Beekeeper Studio"
+	case strings.HasPrefix(k, "bepinex/"):
+		return "Extracting BepInEx & JavaFarmer Mod"
+	default:
+		return "Extracting The Farmer Was Replaced"
+	}
+}
+
+func extractFresh(base, id string, src *Source, logf func(string, ...any), onProgress ProgressFunc) error {
+	if err := src.VerifyPayload(onProgress); err != nil {
 		return err
 	}
 	tmp := filepath.Join(base, fmt.Sprintf(".tmp-%s-%d", id, os.Getpid()))
@@ -181,8 +233,34 @@ func extractFresh(base, id string, src *Source, logf func(string, ...any)) error
 		}
 	}()
 	files := sortedBySize(src.manifest.Files)
+	var totalBytes int64
+	for _, f := range files {
+		totalBytes += f.Size
+	}
+	var doneBytes int64
+	var doneFiles int64
+	totalFiles := int64(len(files))
+	var progMu sync.Mutex
+	lastReport := time.Now()
+
 	if err := parallel(files, func(f payload.File) error {
-		return src.extract(f, filepath.Join(tmp, filepath.FromSlash(f.Path)))
+		if err := src.extract(f, filepath.Join(tmp, filepath.FromSlash(f.Path))); err != nil {
+			return err
+		}
+		b := atomic.AddInt64(&doneBytes, f.Size)
+		c := atomic.AddInt64(&doneFiles, 1)
+		if onProgress != nil {
+			progMu.Lock()
+			if time.Since(lastReport) >= 75*time.Millisecond || c == totalFiles {
+				lastReport = time.Now()
+				frac := float64(b) / float64(max64(1, totalBytes))
+				pct := 20.0 + frac*78.0
+				onProgress(pct, stageLabelForPath(f.Path),
+					fmt.Sprintf("%.0f / %.0f MB  (%d / %d files)", float64(b)/1e6, float64(totalBytes)/1e6, c, totalFiles))
+			}
+			progMu.Unlock()
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -196,7 +274,7 @@ func extractFresh(base, id string, src *Source, logf func(string, ...any)) error
 
 // verifyDir checks every manifest file (SHA-256 for code/config, size for the rest), restores
 // the broken ones from the payload and removes unexpected executables.
-func verifyDir(dir string, src *Source, st *Stats, logf func(string, ...any)) error {
+func verifyDir(dir string, src *Source, st *Stats, logf func(string, ...any), onProgress ProgressFunc) error {
 	m := src.manifest
 	known := make(map[string]bool, len(m.Files))
 	var toHash, broken []payload.File
@@ -226,7 +304,7 @@ func verifyDir(dir string, src *Source, st *Stats, logf func(string, ...any)) er
 		return err
 	}
 
-	// Unexpected files: executables anywhere, anything inside code-only folders, our temp files.
+	// Unexpected files: executables anywhere (outside studio runtime dirs), stray files inside strict folders, temp files.
 	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // unreadable entries are left alone; manifest files were checked above
@@ -266,6 +344,9 @@ func verifyDir(dir string, src *Source, st *Stats, logf func(string, ...any)) er
 	}
 
 	sort.Slice(broken, func(i, j int) bool { return broken[i].Path < broken[j].Path })
+	if len(broken) > 0 && onProgress != nil {
+		onProgress(50, "Repairing bundled files...", fmt.Sprintf("Restoring %d modified or missing files", len(broken)))
+	}
 	if err := parallel(broken, func(f payload.File) error {
 		return src.extract(f, filepath.Join(dir, filepath.FromSlash(f.Path)))
 	}); err != nil {
@@ -338,6 +419,13 @@ func sortedBySize(files []payload.File) []payload.File {
 	out := append([]payload.File(nil), files...)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Size > out[j].Size })
 	return out
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // parallel runs fn for every file on a small worker pool and returns the first error.

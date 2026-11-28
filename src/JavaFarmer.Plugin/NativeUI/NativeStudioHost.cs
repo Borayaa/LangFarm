@@ -1,16 +1,9 @@
 // Native Studio Host & Top-Right HUD Buttons for JavaFarmer.Plugin
-// 1. Reads the game's real top-right HUD buttons directly from MainSim.Inst.researchMenu
-//    (plusButton, infoButton, openCloseButton) and clones plusButton using NativeUiFactory
-//    to place three native ColoredButtons right alongside '+' (new file), 'i' (info), and Upgrade:
-//      - '++'  : Real VS Code (+ all 13 official language extensions)
-//      - 'R'   : Real RStudio Desktop (pre-connected to live farm.sqlite + tidyverse)
-//      - 'SQL' : Real Beekeeper Studio (opened directly on live farm.sqlite)
-// 2. Embeds the LITERAL real VS Code, RStudio, and Beekeeper Studio desktop windows inside the game
-//    screen below our 42px native Unity top bar via Win32StudioEmbedder (DockedOverlay / NativeChild / PopOut),
-//    with automatic live farm.sqlite + workspace syncing, SQL->R->Java pipeline runner, and HUD overlays.
+// Zero fallbacks: embeds the REAL Visual Studio Code (+13 official language extensions),
+// REAL RStudio Desktop (+ portable R + tidyverse), and REAL Beekeeper Studio directly inside
+// The Farmer Was Replaced below a sleek 44px native uGUI top bar, with a live native progress bar.
 using System;
 using System.Diagnostics;
-using System.IO;
 using System.Reflection;
 using HarmonyLib;
 using TMPro;
@@ -36,7 +29,15 @@ namespace JavaFarmer.Plugin.NativeUI
         private static readonly FieldInfo fInfoButton = AccessTools.Field(typeof(ResearchMenu), "infoButton");
         private static readonly FieldInfo fOpenCloseButton = AccessTools.Field(typeof(ResearchMenu), "openCloseButton");
 
-        private const float TopBarLogicalHeight = 42f;
+        private const float TopBarLogicalHeight = 44f;
+
+        private static readonly Color VsCodeAccent = new Color(0.16f, 0.47f, 0.88f, 1f);
+        private static readonly Color RStudioAccent = new Color(0.11f, 0.58f, 0.78f, 1f);
+        private static readonly Color BeekeeperAccent = new Color(0.82f, 0.53f, 0.14f, 1f);
+        private static readonly Color CardBorderColor = new Color(0.22f, 0.27f, 0.34f, 1f);
+        private static readonly Color CardBgColor = new Color(0.10f, 0.12f, 0.16f, 1f);
+        private static readonly Color TrackBgColor = new Color(0.16f, 0.19f, 0.25f, 1f);
+        private static readonly Color PillBgColor = new Color(0.15f, 0.20f, 0.27f, 1f);
 
         private GameObject hudBtnVsCode;
         private GameObject hudBtnRStudio;
@@ -51,29 +52,35 @@ namespace JavaFarmer.Plugin.NativeUI
         private GameObject overlayRoot;
         private RectTransform topBarRect;
 
-        private ColoredButton navFarmBtn;
         private ColoredButton navVsCodeBtn;
         private ColoredButton navRStudioBtn;
         private ColoredButton navBeekeeperBtn;
         private ColoredButton modeBtn;
-        private ColoredButton fallbackToggleBtn;
         private TextMeshProUGUI topStatusLabel;
 
-        // Embedded external-app host status card (visible while launching or if app not installed yet)
-        private GameObject externalStatusPanel;
-        private TextMeshProUGUI extTitleText;
-        private TextMeshProUGUI extBodyText;
-        private ColoredButton extLaunchBtn;
-        private ColoredButton extReattachBtn;
-        private ColoredButton extSetupBtn;
+        // Sleek centered studio host card with real native uGUI progress bar
+        private GameObject hostCardPanel;
+        private Image cardAccentStripe;
+        private Image badgeBg;
+        private TextMeshProUGUI badgeText;
+        private TextMeshProUGUI cardTitleText;
+        private TextMeshProUGUI cardSubtitleText;
+        private Image statusPillBg;
+        private TextMeshProUGUI statusPillText;
 
-        // Optional built-in native Unity fallback screens (toggled on demand if external app isn't installed yet)
-        private bool useBuiltInFallback;
-        private VsCodeScreen vsCodeFallback;
-        private RStudioScreen rStudioFallback;
-        private BeekeeperStudioScreen beekeeperFallback;
+        private GameObject progressSection;
+        private TextMeshProUGUI progressStepText;
+        private TextMeshProUGUI progressPctText;
+        private RectTransform progressFillRect;
+        private Image progressFillImg;
+
+        private TextMeshProUGUI metaLineText;
+        private ColoredButton primaryActionBtn;
+        private ColoredButton secondaryActionBtn;
+        private ColoredButton installActionBtn;
 
         private readonly Win32StudioEmbedder embedder = new Win32StudioEmbedder();
+        private readonly StudioInstallerRunner installer = new StudioInstallerRunner();
         private readonly FarmHudOverlay farmHudOverlay = new FarmHudOverlay();
 
         private float nextAttachAttempt;
@@ -103,7 +110,9 @@ namespace JavaFarmer.Plugin.NativeUI
         public static void LaunchStudioInstallerExternal()
         {
             EnsureCreated();
-            Instance.LaunchSetupScript();
+            if (ActiveScreen == StudioScreenKind.None)
+                Instance.SwitchTo(StudioScreenKind.VSCode);
+            Instance.StartInGameInstaller();
         }
 
         public static void OpenScreen(StudioScreenKind screen)
@@ -120,26 +129,26 @@ namespace JavaFarmer.Plugin.NativeUI
 
         private void OnDestroy()
         {
+            installer.Dispose();
             embedder.Dispose();
             farmHudOverlay.Dispose();
-            rStudioFallback?.Dispose();
         }
 
         private void OnApplicationQuit()
         {
+            installer.Dispose();
             embedder.Dispose();
         }
 
         private void Update()
         {
-            // Periodically attach top-right native HUD buttons on scene load / reload
             if (hudBtnVsCode == null && Time.unscaledTime >= nextAttachAttempt)
             {
                 nextAttachAttempt = Time.unscaledTime + 0.5f;
                 TryInstallHudButtons();
             }
 
-            // Detect active save slot switch (#10) and restore per-save studio preferences (#32)
+            // Detect save-slot switch and restore per-save embed mode
             string currentSave = StudioWorkspaceSync.GetActiveSaveName();
             if (!string.Equals(currentSave, lastTrackedSaveName, StringComparison.Ordinal))
             {
@@ -162,7 +171,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 }
             }
 
-            // Mirror native plusButton visibility (hides automatically during ResearchMenu or Pause Menu)
+            // Mirror native plusButton visibility
             if (hudBtnVsCode != null && plusButtonRef != null)
             {
                 bool showHud = plusButtonRef.activeSelf && ActiveScreen == StudioScreenKind.None;
@@ -171,27 +180,29 @@ namespace JavaFarmer.Plugin.NativeUI
                 if (hudBtnBeekeeper != null && hudBtnBeekeeper.activeSelf != showHud) hudBtnBeekeeper.SetActive(showHud);
             }
 
+            // Check if background installer finished -> auto-launch active studio immediately
+            if (installer.ConsumeCompletion(out bool ok, out string err))
+            {
+                if (topStatusLabel != null)
+                    topStatusLabel.text = ok ? "Studios ready — launching..." : ("Setup error: " + err);
+                if (ok && ActiveScreen != StudioScreenKind.None)
+                {
+                    embedder.Activate(ActiveScreen, out string launchMsg);
+                    if (topStatusLabel != null && !string.IsNullOrEmpty(launchMsg))
+                        topStatusLabel.text = launchMsg;
+                }
+            }
+
             // Poll VS Code commands, RStudio/Beekeeper writeback, breakpoints, 3D tile highlights & plot HUD
             StudioBridgeService.Tick();
             farmHudOverlay.Tick(ActiveScreen != StudioScreenKind.None);
 
-            // Keep real embedded desktop studio window locked below our 42px top bar & periodically sync farm.sqlite
             if (ActiveScreen != StudioScreenKind.None)
             {
-                if (!useBuiltInFallback)
-                {
-                    float topPx = ComputeTopBarHeightPixels();
-                    embedder.Tick(topPx);
-                    RefreshExternalStatusCard(ActiveScreen);
-                }
-                else
-                {
-                    if (ActiveScreen == StudioScreenKind.VSCode) vsCodeFallback?.HandleShortcuts();
-                    else if (ActiveScreen == StudioScreenKind.RStudio) rStudioFallback?.HandleShortcuts();
-                    else if (ActiveScreen == StudioScreenKind.Beekeeper) beekeeperFallback?.HandleShortcuts();
-                }
+                float topPx = ComputeTopBarHeightPixels();
+                embedder.Tick(topPx);
+                RefreshHostCard(ActiveScreen);
 
-                // Auto-sync live game state -> farm.sqlite at configurable interval (0 = manual only)
                 float interval = StudioWorkspaceSync.AutoSyncSeconds;
                 if (interval > 0f && Time.unscaledTime >= nextLiveSyncTime)
                 {
@@ -241,15 +252,15 @@ namespace JavaFarmer.Plugin.NativeUI
                 {
                     int insertIdx = plusGo.transform.GetSiblingIndex();
                     hudBtnBeekeeper = CreateHudButtonInLayout(plusGo, parent, "JavaFarmer_BtnBeekeeper", "SQL",
-                        "Beekeeper Studio\nOpens real Beekeeper Studio embedded in-game on live farm.sqlite.",
+                        "Beekeeper Studio\nOpens bundled Beekeeper Studio docked inside the game on live farm.sqlite.",
                         insertIdx, () => OpenScreen(StudioScreenKind.Beekeeper));
 
                     hudBtnRStudio = CreateHudButtonInLayout(plusGo, parent, "JavaFarmer_BtnRStudio", "R",
-                        "RStudio Desktop + tidyverse\nOpens real RStudio embedded in-game with .Rproj & live farm.sqlite bridge.",
+                        "RStudio Desktop + tidyverse\nOpens bundled RStudio Desktop docked inside the game with live farm.sqlite.",
                         insertIdx + 1, () => OpenScreen(StudioScreenKind.RStudio));
 
                     hudBtnVsCode = CreateHudButtonInLayout(plusGo, parent, "JavaFarmer_BtnVSCode", "++",
-                        "VS Code\nOpens real Visual Studio Code embedded in-game with all 13 language extensions.",
+                        "Visual Studio Code\nOpens bundled VS Code docked inside the game with all 13 language extensions.",
                         insertIdx + 2, () => OpenScreen(StudioScreenKind.VSCode));
                 }
                 else if (plusRt != null)
@@ -272,15 +283,15 @@ namespace JavaFarmer.Plugin.NativeUI
                     float y = plusRt.anchoredPosition.y;
 
                     hudBtnVsCode = CreateHudButtonAnchored(plusRt, parent, "JavaFarmer_BtnVSCode", "++",
-                        "VS Code\nOpens real Visual Studio Code embedded in-game with all 13 language extensions.",
+                        "Visual Studio Code\nOpens bundled VS Code docked inside the game with all 13 language extensions.",
                         edgeX + dir * step * 1f, y, () => OpenScreen(StudioScreenKind.VSCode));
 
                     hudBtnRStudio = CreateHudButtonAnchored(plusRt, parent, "JavaFarmer_BtnRStudio", "R",
-                        "RStudio Desktop + tidyverse\nOpens real RStudio embedded in-game with .Rproj & live farm.sqlite bridge.",
+                        "RStudio Desktop + tidyverse\nOpens bundled RStudio Desktop docked inside the game with live farm.sqlite.",
                         edgeX + dir * step * 2f, y, () => OpenScreen(StudioScreenKind.RStudio));
 
                     hudBtnBeekeeper = CreateHudButtonAnchored(plusRt, parent, "JavaFarmer_BtnBeekeeper", "SQL",
-                        "Beekeeper Studio\nOpens real Beekeeper Studio embedded in-game on live farm.sqlite.",
+                        "Beekeeper Studio\nOpens bundled Beekeeper Studio docked inside the game on live farm.sqlite.",
                         edgeX + dir * step * 3f, y, () => OpenScreen(StudioScreenKind.Beekeeper));
 
                     var warnRt = (MainSim.Inst?.warningIcon != null ? MainSim.Inst.warningIcon.transform as RectTransform : null)
@@ -377,189 +388,323 @@ namespace JavaFarmer.Plugin.NativeUI
                 hostCanvas = NativeUiFactory.FindOverlayCanvas();
             if (hostCanvas == null) return;
 
-            overlayRoot = NativeUiFactory.CreatePanel(hostCanvas.transform, "JavaFarmer_NativeStudioScreen", NativeUiFactory.BgWindow);
+            overlayRoot = NativeUiFactory.CreatePanel(hostCanvas.transform, "JavaFarmer_NativeStudioScreen", NativeUiFactory.BgEditor);
             NativeUiFactory.StretchFill((RectTransform)overlayRoot.transform);
             NativeUiFactory.AddVLayout(overlayRoot, 0f, 0, true, false);
             overlayRoot.transform.SetAsLastSibling();
 
-            // 42px Shared Native Top Bar (always stays above the embedded real VS Code / RStudio / Beekeeper window)
+            // Clean, spacious 44px Native Top Bar
             var topBar = NativeUiFactory.CreatePanel(overlayRoot.transform, "StudioTopBar", NativeUiFactory.BgHeader);
             topBarRect = (RectTransform)topBar.transform;
             topBar.AddComponent<LayoutElement>().preferredHeight = TopBarLogicalHeight;
-            NativeUiFactory.AddHLayout(topBar, 6f, 6, false, true);
+            var topLayout = NativeUiFactory.AddHLayout(topBar, 6f, 6, false, true);
+            topLayout.padding = new RectOffset(10, 12, 6, 6);
 
-            navFarmBtn = NativeUiFactory.CreateButton(topBar.transform, "< Farm", "Return to Farm View", () => SwitchTo(StudioScreenKind.None), 86f, 30f);
-            navVsCodeBtn = NativeUiFactory.CreateButton(topBar.transform, "++ VS Code", "Real Visual Studio Code", () => SwitchTo(StudioScreenKind.VSCode), 112f, 30f);
-            navRStudioBtn = NativeUiFactory.CreateButton(topBar.transform, "R  RStudio", "Real RStudio Desktop + tidyverse", () => SwitchTo(StudioScreenKind.RStudio), 108f, 30f);
-            navBeekeeperBtn = NativeUiFactory.CreateButton(topBar.transform, "SQL  Beekeeper", "Real Beekeeper Studio", () => SwitchTo(StudioScreenKind.Beekeeper), 132f, 30f);
+            NativeUiFactory.CreateButton(topBar.transform, "< Farm", "Return to Farm View", () => SwitchTo(StudioScreenKind.None), 78f, 32f);
+            AddTopBarDivider(topBar.transform);
 
-            modeBtn = NativeUiFactory.CreateButton(topBar.transform, "Mode: Docked",
-                "Cycle real window embed mode: Docked Overlay -> Native SetParent Child -> Pop-Out Window",
-                CycleEmbedMode, 114f, 30f);
+            navVsCodeBtn = NativeUiFactory.CreateButton(topBar.transform, "VS Code", "Visual Studio Code (+13 official language extensions)", () => SwitchTo(StudioScreenKind.VSCode), 92f, 32f);
+            navRStudioBtn = NativeUiFactory.CreateButton(topBar.transform, "RStudio", "RStudio Desktop (+ portable R & tidyverse)", () => SwitchTo(StudioScreenKind.RStudio), 92f, 32f);
+            navBeekeeperBtn = NativeUiFactory.CreateButton(topBar.transform, "Beekeeper", "Beekeeper Studio (live 19-table farm.sqlite)", () => SwitchTo(StudioScreenKind.Beekeeper), 104f, 32f);
 
-            NativeUiFactory.CreateButton(topBar.transform, "Sync Farm",
-                "Export latest live farm tiles, inventory, drones & upgrades to farm.sqlite and CSV/JSON right now",
+            AddTopBarDivider(topBar.transform);
+
+            NativeUiFactory.CreateButton(topBar.transform, "Sync",
+                "Export latest live farm tiles, inventory, drones & upgrades to farm.sqlite and CSV/JSON",
                 () =>
                 {
                     StudioWorkspaceSync.SyncAll(out string msg);
                     if (topStatusLabel != null) topStatusLabel.text = msg;
-                }, 88f, 30f, NativeUiFactory.AccentGreen);
+                }, 66f, 32f, NativeUiFactory.AccentGreen);
 
             NativeUiFactory.CreateButton(topBar.transform, "Pipeline",
-                "Run combined SQL -> R (tidyverse) -> Java farm pipeline in order",
+                "Run SQL -> R (tidyverse) -> Java farm pipeline in order",
                 () =>
                 {
                     StudioBridgeService.RunPolyglotPipeline(out string msg);
                     if (topStatusLabel != null) topStatusLabel.text = msg;
-                }, 82f, 30f, NativeUiFactory.AccentBlue);
+                }, 80f, 32f, VsCodeAccent);
 
-            fallbackToggleBtn = NativeUiFactory.CreateButton(topBar.transform, "Real App",
-                "Toggle between real embedded desktop app and built-in Unity fallback screen",
-                ToggleBuiltInFallback, 92f, 30f);
+            modeBtn = NativeUiFactory.CreateButton(topBar.transform, "Docked",
+                "Cycle embed mode: Docked Overlay -> Native Child -> Pop-Out Window",
+                CycleEmbedMode, 84f, 32f);
 
             NativeUiFactory.CreateButton(topBar.transform, "Folder",
-                "Open active save folder (contains code files, farm.sqlite, exports/, .vscode & .Rproj)",
-                OpenSaveFolder, 68f, 30f);
+                "Open active save folder (code files, farm.sqlite, exports/)",
+                OpenSaveFolder, 68f, 32f);
 
             var spacer = NativeUiFactory.CreatePanel(topBar.transform, "TopSpacer", Color.clear);
             spacer.GetComponent<Image>().raycastTarget = false;
             spacer.AddComponent<LayoutElement>().flexibleWidth = 1f;
 
-            topStatusLabel = NativeUiFactory.CreateLabel(topBar.transform, "Offline Mode · Leaderboards Disabled", 12f,
+            topStatusLabel = NativeUiFactory.CreateLabel(topBar.transform, "Live SQLite · 19 Tables", 12f,
                 NativeUiFactory.TextMuted, FontStyles.Normal, TextAlignmentOptions.MidlineRight);
-            topStatusLabel.gameObject.AddComponent<LayoutElement>().preferredWidth = 260f;
+            topStatusLabel.enableWordWrapping = false;
+            topStatusLabel.overflowMode = TextOverflowModes.Ellipsis;
+            topStatusLabel.gameObject.AddComponent<LayoutElement>().preferredWidth = 220f;
 
-            // Content container below the 42px top bar
-            var contentHost = NativeUiFactory.CreatePanel(overlayRoot.transform, "StudioContentHost", NativeUiFactory.BgWindow);
+            // Subtle 1px separator line below the top bar
+            var sepLine = NativeUiFactory.CreatePanel(overlayRoot.transform, "TopBarBorder", CardBorderColor);
+            sepLine.GetComponent<Image>().raycastTarget = false;
+            sepLine.AddComponent<LayoutElement>().preferredHeight = 1f;
+
+            // Content container below the top bar
+            var contentHost = NativeUiFactory.CreatePanel(overlayRoot.transform, "StudioContentHost", NativeUiFactory.BgEditor);
             var hostLe = contentHost.AddComponent<LayoutElement>();
             hostLe.flexibleHeight = 1f;
             hostLe.flexibleWidth = 1f;
 
-            BuildExternalStatusCard(contentHost.transform);
+            BuildHostCard(contentHost.transform);
 
-            // Built-in fallback screens (inactive by default; real VS Code / RStudio / Beekeeper are primary)
-            vsCodeFallback = new VsCodeScreen(contentHost.transform);
-            rStudioFallback = new RStudioScreen(contentHost.transform);
-            beekeeperFallback = new BeekeeperStudioScreen(contentHost.transform);
-
-            vsCodeFallback.Root.SetActive(false);
-            rStudioFallback.Root.SetActive(false);
-            beekeeperFallback.Root.SetActive(false);
             overlayRoot.SetActive(false);
             UpdateModeButtonLabel();
         }
 
-        private void BuildExternalStatusCard(Transform parent)
+        private static void AddTopBarDivider(Transform parent)
         {
-            externalStatusPanel = NativeUiFactory.CreatePanel(parent, "ExternalStudioStatusPanel", NativeUiFactory.BgEditor);
-            NativeUiFactory.StretchFill((RectTransform)externalStatusPanel.transform);
+            var div = NativeUiFactory.CreatePanel(parent, "Divider", CardBorderColor);
+            div.GetComponent<Image>().raycastTarget = false;
+            var le = div.AddComponent<LayoutElement>();
+            le.preferredWidth = 1f;
+            le.minWidth = 1f;
+            le.preferredHeight = 20f;
+        }
 
-            var card = NativeUiFactory.CreatePanel(externalStatusPanel.transform, "StatusCard", NativeUiFactory.BgPanel);
-            var cardRt = (RectTransform)card.transform;
-            cardRt.anchorMin = new Vector2(0.5f, 0.5f);
-            cardRt.anchorMax = new Vector2(0.5f, 0.5f);
-            cardRt.pivot = new Vector2(0.5f, 0.5f);
-            cardRt.sizeDelta = new Vector2(760f, 360f);
-            cardRt.anchoredPosition = Vector2.zero;
-            NativeUiFactory.AddVLayout(card, 12f, 24, true, false);
+        private void BuildHostCard(Transform parent)
+        {
+            hostCardPanel = NativeUiFactory.CreatePanel(parent, "StudioHostBackdrop", NativeUiFactory.BgEditor);
+            NativeUiFactory.StretchFill((RectTransform)hostCardPanel.transform);
 
-            extTitleText = NativeUiFactory.CreateLabel(card.transform, "Visual Studio Code", 22f, NativeUiFactory.TextPrimary, FontStyles.Bold);
-            extTitleText.gameObject.AddComponent<LayoutElement>().preferredHeight = 32f;
+            // Outer 1px border frame
+            var borderFrame = NativeUiFactory.CreatePanel(hostCardPanel.transform, "StudioCardFrame", CardBorderColor);
+            var frameRt = (RectTransform)borderFrame.transform;
+            frameRt.anchorMin = new Vector2(0.5f, 0.5f);
+            frameRt.anchorMax = new Vector2(0.5f, 0.5f);
+            frameRt.pivot = new Vector2(0.5f, 0.5f);
+            frameRt.sizeDelta = new Vector2(640f, 290f);
+            frameRt.anchoredPosition = Vector2.zero;
 
-            extBodyText = NativeUiFactory.CreateLabel(card.transform, "", 14f, NativeUiFactory.TextMuted);
-            var bodyLe = extBodyText.gameObject.AddComponent<LayoutElement>();
-            bodyLe.flexibleHeight = 1f;
-            bodyLe.minHeight = 180f;
+            // Inner dark slate card
+            var card = NativeUiFactory.CreatePanel(borderFrame.transform, "StudioCard", CardBgColor);
+            NativeUiFactory.StretchFill((RectTransform)card.transform, 1f, 1f, 1f, 1f);
+            NativeUiFactory.AddVLayout(card, 0f, 0, true, false);
 
-            var btnRow = NativeUiFactory.CreatePanel(card.transform, "ActionButtons", Color.clear);
+            // 4px Colored Top Accent Stripe
+            var stripe = NativeUiFactory.CreatePanel(card.transform, "AccentStripe", VsCodeAccent);
+            stripe.GetComponent<Image>().raycastTarget = false;
+            stripe.AddComponent<LayoutElement>().preferredHeight = 4f;
+            cardAccentStripe = stripe.GetComponent<Image>();
+
+            // Card Body Container
+            var body = NativeUiFactory.CreatePanel(card.transform, "CardBody", Color.clear);
+            body.GetComponent<Image>().raycastTarget = false;
+            body.AddComponent<LayoutElement>().flexibleHeight = 1f;
+            var bodyVlg = NativeUiFactory.AddVLayout(body, 16f, 24, true, false);
+            bodyVlg.padding = new RectOffset(28, 28, 22, 22);
+
+            // Row 1: Studio Monogram Badge + Title/Subtitle + Status Pill
+            var headerRow = NativeUiFactory.CreatePanel(body.transform, "HeaderRow", Color.clear);
+            headerRow.GetComponent<Image>().raycastTarget = false;
+            headerRow.AddComponent<LayoutElement>().preferredHeight = 50f;
+            NativeUiFactory.AddHLayout(headerRow, 14f, 0, false, true);
+
+            var badgeGo = NativeUiFactory.CreatePanel(headerRow.transform, "StudioBadge", VsCodeAccent);
+            badgeGo.GetComponent<Image>().raycastTarget = false;
+            badgeBg = badgeGo.GetComponent<Image>();
+            var badgeLe = badgeGo.AddComponent<LayoutElement>();
+            badgeLe.preferredWidth = 48f;
+            badgeLe.preferredHeight = 48f;
+            badgeText = NativeUiFactory.CreateLabel(badgeGo.transform, "++", 18f, Color.white, FontStyles.Bold, TextAlignmentOptions.Center);
+            NativeUiFactory.StretchFill((RectTransform)badgeText.transform);
+
+            var titleCol = NativeUiFactory.CreatePanel(headerRow.transform, "TitleCol", Color.clear);
+            titleCol.GetComponent<Image>().raycastTarget = false;
+            titleCol.AddComponent<LayoutElement>().flexibleWidth = 1f;
+            NativeUiFactory.AddVLayout(titleCol, 2f, 0, true, false);
+
+            cardTitleText = NativeUiFactory.CreateLabel(titleCol.transform, "Visual Studio Code", 20f, NativeUiFactory.TextPrimary, FontStyles.Bold);
+            cardTitleText.gameObject.AddComponent<LayoutElement>().preferredHeight = 26f;
+
+            cardSubtitleText = NativeUiFactory.CreateLabel(titleCol.transform, "13 Official Language Extensions · IntelliSense & Tasks", 13f, NativeUiFactory.TextMuted);
+            cardSubtitleText.gameObject.AddComponent<LayoutElement>().preferredHeight = 20f;
+
+            var pillGo = NativeUiFactory.CreatePanel(headerRow.transform, "StatusPill", PillBgColor);
+            pillGo.GetComponent<Image>().raycastTarget = false;
+            statusPillBg = pillGo.GetComponent<Image>();
+            var pillLe = pillGo.AddComponent<LayoutElement>();
+            pillLe.preferredWidth = 112f;
+            pillLe.preferredHeight = 28f;
+            statusPillText = NativeUiFactory.CreateLabel(pillGo.transform, "Bundled", 12f, NativeUiFactory.TextPrimary, FontStyles.Bold, TextAlignmentOptions.Center);
+            NativeUiFactory.StretchFill((RectTransform)statusPillText.transform, 6f, 6f, 2f, 2f);
+
+            // Row 2: Live Progress Bar Section (Step Label + % + Smooth Fill Bar)
+            progressSection = NativeUiFactory.CreatePanel(body.transform, "ProgressSection", Color.clear);
+            progressSection.GetComponent<Image>().raycastTarget = false;
+            progressSection.AddComponent<LayoutElement>().preferredHeight = 48f;
+            NativeUiFactory.AddVLayout(progressSection, 8f, 0, true, false);
+
+            var progLabelRow = NativeUiFactory.CreatePanel(progressSection.transform, "ProgressLabelRow", Color.clear);
+            progLabelRow.GetComponent<Image>().raycastTarget = false;
+            progLabelRow.AddComponent<LayoutElement>().preferredHeight = 20f;
+            NativeUiFactory.AddHLayout(progLabelRow, 8f, 0, false, true);
+
+            progressStepText = NativeUiFactory.CreateLabel(progLabelRow.transform, "Launching...", 13f, NativeUiFactory.TextPrimary);
+            progressStepText.enableWordWrapping = false;
+            progressStepText.overflowMode = TextOverflowModes.Ellipsis;
+            progressStepText.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+
+            progressPctText = NativeUiFactory.CreateLabel(progLabelRow.transform, "0%", 13f, NativeUiFactory.TextPrimary, FontStyles.Bold, TextAlignmentOptions.MidlineRight);
+            progressPctText.gameObject.AddComponent<LayoutElement>().preferredWidth = 48f;
+
+            var trackGo = NativeUiFactory.CreatePanel(progressSection.transform, "ProgressTrack", TrackBgColor);
+            trackGo.GetComponent<Image>().raycastTarget = false;
+            trackGo.AddComponent<LayoutElement>().preferredHeight = 12f;
+
+            var fillGo = NativeUiFactory.CreatePanel(trackGo.transform, "ProgressFill", VsCodeAccent);
+            fillGo.GetComponent<Image>().raycastTarget = false;
+            progressFillImg = fillGo.GetComponent<Image>();
+            progressFillRect = (RectTransform)fillGo.transform;
+            progressFillRect.anchorMin = Vector2.zero;
+            progressFillRect.anchorMax = new Vector2(0.05f, 1f);
+            progressFillRect.offsetMin = Vector2.zero;
+            progressFillRect.offsetMax = Vector2.zero;
+
+            // Row 3: Compact Metadata Bar
+            metaLineText = NativeUiFactory.CreateLabel(body.transform, "", 12.5f, NativeUiFactory.TextMuted);
+            metaLineText.gameObject.AddComponent<LayoutElement>().preferredHeight = 36f;
+
+            // Row 4: Clean Footer Action Buttons
+            var btnRow = NativeUiFactory.CreatePanel(body.transform, "ActionButtons", Color.clear);
             btnRow.GetComponent<Image>().raycastTarget = false;
-            btnRow.AddComponent<LayoutElement>().preferredHeight = 38f;
+            btnRow.AddComponent<LayoutElement>().preferredHeight = 36f;
             NativeUiFactory.AddHLayout(btnRow, 10f, 0, false, true);
 
-            extLaunchBtn = NativeUiFactory.CreateButton(btnRow.transform, "Launch / Focus App",
-                "Scan for and launch the real desktop application embedded inside this screen",
+            primaryActionBtn = NativeUiFactory.CreateButton(btnRow.transform, "Launch / Focus",
+                "Launch or focus the real desktop application docked inside this game screen",
                 () =>
                 {
                     if (ActiveScreen == StudioScreenKind.None) return;
                     embedder.Activate(ActiveScreen, out string msg);
                     if (topStatusLabel != null) topStatusLabel.text = msg;
-                    RefreshExternalStatusCard(ActiveScreen);
-                }, 170f, 34f, NativeUiFactory.AccentBlue);
+                    RefreshHostCard(ActiveScreen);
+                }, 150f, 34f, VsCodeAccent);
 
-            extReattachBtn = NativeUiFactory.CreateButton(btnRow.transform, "Re-Attach Window",
-                "Capture and dock an already-open VS Code / RStudio / Beekeeper window into this game screen",
+            secondaryActionBtn = NativeUiFactory.CreateButton(btnRow.transform, "Re-Attach Window",
+                "Capture and dock an already-open VS Code, RStudio, or Beekeeper window",
                 () =>
                 {
                     if (ActiveScreen == StudioScreenKind.None) return;
                     bool ok = embedder.TryReattach(ActiveScreen);
                     if (topStatusLabel != null)
                         topStatusLabel.text = ok ? "Window re-attached!" : "No open window found yet.";
-                    RefreshExternalStatusCard(ActiveScreen);
-                }, 160f, 34f);
+                    RefreshHostCard(ActiveScreen);
+                }, 150f, 34f);
 
-            extSetupBtn = NativeUiFactory.CreateButton(btnRow.transform, "Run Studio Installer",
-                "Launches setup-studios.ps1 in PowerShell to install portable VS Code (+ all 13 language extensions), RStudio & Beekeeper Studio",
-                LaunchSetupScript, 185f, 34f, NativeUiFactory.AccentGreen);
-
-            NativeUiFactory.CreateButton(btnRow.transform, "Built-in Fallback",
-                "Temporarily switch to the built-in Unity UI screen while installing the desktop app",
-                ToggleBuiltInFallback, 150f, 34f);
+            installActionBtn = NativeUiFactory.CreateButton(btnRow.transform, "Download Studios",
+                "Downloads portable VS Code (+13 ext), RStudio + tidyverse & Beekeeper with live progress",
+                StartInGameInstaller, 165f, 34f, NativeUiFactory.AccentGreen);
         }
 
-        private void RefreshExternalStatusCard(StudioScreenKind kind)
+        private static Color GetStudioAccent(StudioScreenKind kind)
         {
-            if (externalStatusPanel == null || kind == StudioScreenKind.None) return;
+            if (kind == StudioScreenKind.RStudio) return RStudioAccent;
+            if (kind == StudioScreenKind.Beekeeper) return BeekeeperAccent;
+            return VsCodeAccent;
+        }
 
-            bool attached = embedder.IsWindowAttached(kind);
-            if (attached && embedder.EmbedMode != StudioEmbedMode.PopOut)
+        private void RefreshHostCard(StudioScreenKind kind)
+        {
+            if (hostCardPanel == null || kind == StudioScreenKind.None) return;
+
+            Color accent = GetStudioAccent(kind);
+            if (cardAccentStripe != null) cardAccentStripe.color = accent;
+            if (badgeBg != null) badgeBg.color = accent;
+            if (progressFillImg != null) progressFillImg.color = accent;
+
+            if (badgeText != null)
+                badgeText.text = kind == StudioScreenKind.VSCode ? "++" : kind == StudioScreenKind.RStudio ? "R" : "SQL";
+            if (cardTitleText != null)
+                cardTitleText.text = StudioWorkspaceSync.StudioDisplayName(kind);
+            if (cardSubtitleText != null)
             {
-                // The real desktop app covers this panel cleanly; keep background dark & quiet
-                if (extTitleText != null)
-                    extTitleText.text = StudioWorkspaceSync.StudioDisplayName(kind) + " (Embedded Active)";
-                if (extBodyText != null)
-                    extBodyText.text = embedder.GetStatus(kind) + "\n\nSave folder: " + StudioWorkspaceSync.GetActiveSaveDirectory() +
-                        "\nLive SQLite DB: " + StudioWorkspaceSync.GetSqlitePath();
-                return;
+                cardSubtitleText.text = kind == StudioScreenKind.VSCode
+                    ? "13 Official Language Extensions · IntelliSense & Run Tasks"
+                    : kind == StudioScreenKind.RStudio
+                        ? "Bundled Portable R + tidyverse · Live farm.sqlite Bridge"
+                        : "Live 19-Table SQLite 3 Database · Views & Exports";
             }
 
-            string name = StudioWorkspaceSync.StudioDisplayName(kind);
+            string saveName = StudioWorkspaceSync.GetActiveSaveName();
             string exe = StudioWorkspaceSync.FindExecutable(kind);
-            string saveDir = StudioWorkspaceSync.GetActiveSaveDirectory();
-            string sqlitePath = StudioWorkspaceSync.GetSqlitePath();
-            string setupScript = StudioWorkspaceSync.GetSetupScriptPath();
+            bool bundled = StudioWorkspaceSync.IsBundledInExe(kind);
+            bool attached = embedder.IsWindowAttached(kind);
+            bool launching = embedder.IsLaunching(kind);
+            bool installing = installer.IsRunning;
 
-            if (extTitleText != null) extTitleText.text = name;
-
-            if (attached && embedder.EmbedMode == StudioEmbedMode.PopOut)
+            if (metaLineText != null)
             {
-                extBodyText.text = name + " is currently running in Pop-Out Window mode.\n\n" +
-                    "• Click 'Mode: Pop-Out' in the top bar to re-dock it inside this game screen.\n" +
-                    "• Live save folder: " + saveDir + "\n" +
-                    "• Live SQLite database: " + sqlitePath;
+                metaLineText.text = "Save Slot: " + saveName + "   ·   Live DB: farm.sqlite (19 tables + CSV/JSON)\n" +
+                    (bundled ? "Source: Bundled inside JavaFarmer.exe (100% offline)"
+                        : !string.IsNullOrEmpty(exe) ? "Source: " + exe
+                        : "This dev build does not contain the portable studios folder yet — use JavaFarmer.exe or click Download Studios.");
+            }
+
+            float pct01 = 0f;
+            string stepText = "";
+            string pillText = "Ready";
+            Color pillColor = PillBgColor;
+
+            if (installing)
+            {
+                pct01 = installer.Progress01;
+                stepText = installer.StatusStep;
+                pillText = "Installing";
+                pillColor = NativeUiFactory.AccentGreen;
+            }
+            else if (attached)
+            {
+                pct01 = 1f;
+                stepText = embedder.EmbedMode == StudioEmbedMode.PopOut
+                    ? StudioWorkspaceSync.StudioDisplayName(kind) + " is open in Pop-Out mode — click Pop-Out in the top bar to re-dock."
+                    : StudioWorkspaceSync.StudioDisplayName(kind) + " is docked seamlessly below the top bar.";
+                pillText = embedder.EmbedMode == StudioEmbedMode.PopOut ? "Pop-Out" : "Active";
+                pillColor = NativeUiFactory.AccentGreen;
+            }
+            else if (launching)
+            {
+                embedder.GetLaunchProgress(kind, out pct01, out stepText);
+                pillText = "Launching";
+                pillColor = accent;
             }
             else if (!string.IsNullOrEmpty(exe))
             {
-                extBodyText.text = (embedder.IsLaunching(kind)
-                        ? "Launching real " + name + " and locking its window inside the game screen...\n\n"
-                        : embedder.GetStatus(kind) + "\n\n") +
-                    "Executable: " + exe + "\n" +
-                    "Workspace: " + saveDir + "\n" +
-                    "Live SQLite DB: " + sqlitePath + "\n\n" +
-                    (kind == StudioScreenKind.VSCode
-                        ? "VS Code extensions configured (13): Python, Pylance, Java Pack, RedHat Java, R, SQLite, SQLTools, C/C++, C#, Rust Analyzer, Zig, ESLint."
-                        : kind == StudioScreenKind.RStudio
-                            ? "RStudio project (.Rproj) + .Rprofile bridge ready — run farm_tables(), farm_crops(), farm_tiles() in the RStudio Console."
-                            : "Beekeeper Studio opens farm.sqlite directly with all 12 live tables + farm_queries.sql.");
+                pct01 = 1f;
+                stepText = bundled ? "Bundled studio ready — click Launch / Focus." : "Studio ready — click Launch / Focus.";
+                pillText = bundled ? "Bundled" : "Installed";
+                pillColor = accent;
             }
             else
             {
-                extBodyText.text = name + " was not found on this PC yet.\n\n" +
-                    "How to install automatically (includes portable VS Code + ALL 13 official language extensions, RStudio Desktop, and Beekeeper Studio):\n" +
-                    "  1. Click 'Run Studio Installer' below (runs " + setupScript + "), OR\n" +
-                    "  2. Install " + name + " normally on Windows and click 'Launch / Focus App', OR\n" +
-                    "  3. Set the custom path in BepInEx/config/javafarmer.plugin.cfg under [Studios].\n\n" +
-                    "Live workspace & SQLite database are already synced at:\n  " + saveDir + "\n  " + sqlitePath;
+                pct01 = 0f;
+                stepText = "Studio binaries not found — click Download Studios (progress appears here).";
+                pillText = "Missing";
+                pillColor = BeekeeperAccent;
             }
+
+            if (statusPillText != null) statusPillText.text = pillText;
+            if (statusPillBg != null) statusPillBg.color = pillColor;
+            if (progressStepText != null) progressStepText.text = stepText;
+            if (progressPctText != null) progressPctText.text = Mathf.RoundToInt(pct01 * 100f) + "%";
+            if (progressFillRect != null)
+                progressFillRect.anchorMax = new Vector2(Mathf.Clamp01(pct01), 1f);
+
+            // Hide Download Studios button completely when studio is already bundled inside the .exe!
+            if (installActionBtn != null)
+                installActionBtn.gameObject.SetActive(string.IsNullOrEmpty(exe) && !installing);
+            if (primaryActionBtn != null)
+                primaryActionBtn.gameObject.SetActive(!string.IsNullOrEmpty(exe) && !installing);
+            if (secondaryActionBtn != null)
+                secondaryActionBtn.gameObject.SetActive(!string.IsNullOrEmpty(exe) && !installing);
         }
 
         private void CycleEmbedMode()
@@ -570,26 +715,16 @@ namespace JavaFarmer.Plugin.NativeUI
                     ? StudioEmbedMode.PopOut
                     : StudioEmbedMode.DockedOverlay;
             ConfigureEmbedMode(next);
-            RefreshExternalStatusCard(ActiveScreen);
+            RefreshHostCard(ActiveScreen);
         }
 
         private void UpdateModeButtonLabel()
         {
             if (modeBtn == null) return;
-            string lbl = embedder.EmbedMode == StudioEmbedMode.DockedOverlay ? "Mode: Docked"
-                : embedder.EmbedMode == StudioEmbedMode.NativeChild ? "Mode: Child"
-                : "Mode: Pop-Out";
+            string lbl = embedder.EmbedMode == StudioEmbedMode.DockedOverlay ? "Docked"
+                : embedder.EmbedMode == StudioEmbedMode.NativeChild ? "Child"
+                : "Pop-Out";
             try { modeBtn.Text = lbl; } catch { }
-        }
-
-        private void ToggleBuiltInFallback()
-        {
-            useBuiltInFallback = !useBuiltInFallback;
-            try { fallbackToggleBtn.Text = useBuiltInFallback ? "Fallback UI" : "Real App"; } catch { }
-            NativeUiFactory.SetButtonHighlight(fallbackToggleBtn, useBuiltInFallback, NativeUiFactory.AccentAmber);
-
-            if (ActiveScreen != StudioScreenKind.None)
-                ApplyScreenVisibility(ActiveScreen);
         }
 
         private static void OpenSaveFolder()
@@ -602,38 +737,12 @@ namespace JavaFarmer.Plugin.NativeUI
             catch (Exception ex) { Log.Warn("OpenSaveFolder failed: " + ex.Message); }
         }
 
-        private void LaunchSetupScript()
+        private void StartInGameInstaller()
         {
-            try
-            {
-                string script = StudioWorkspaceSync.GetSetupScriptPath();
-                if (!File.Exists(script))
-                {
-                    if (topStatusLabel != null)
-                        topStatusLabel.text = "setup-studios.ps1 not found at " + script;
-                    return;
-                }
-
-                if (Win32StudioEmbedder.IsWindowsPlatform)
-                {
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = "powershell.exe",
-                        Arguments = "-NoExit -ExecutionPolicy Bypass -File \"" + script + "\"",
-                        WorkingDirectory = Path.GetDirectoryName(script) ?? ".",
-                        UseShellExecute = true
-                    });
-                    if (topStatusLabel != null) topStatusLabel.text = "Opened PowerShell Studio Installer!";
-                }
-                else
-                {
-                    Process.Start(new ProcessStartInfo { FileName = Path.GetDirectoryName(script) ?? ".", UseShellExecute = true });
-                }
-            }
-            catch (Exception ex)
-            {
-                if (topStatusLabel != null) topStatusLabel.text = "Installer error: " + ex.Message;
-            }
+            string script = StudioWorkspaceSync.GetSetupScriptPath();
+            installer.Start(script, out string msg);
+            if (topStatusLabel != null) topStatusLabel.text = msg;
+            RefreshHostCard(ActiveScreen);
         }
 
         private void SwitchTo(StudioScreenKind screen)
@@ -702,44 +811,20 @@ namespace JavaFarmer.Plugin.NativeUI
             overlayRoot.SetActive(open);
             if (open) overlayRoot.transform.SetAsLastSibling();
 
-            NativeUiFactory.SetButtonHighlight(navVsCodeBtn, screen == StudioScreenKind.VSCode);
-            NativeUiFactory.SetButtonHighlight(navRStudioBtn, screen == StudioScreenKind.RStudio);
-            NativeUiFactory.SetButtonHighlight(navBeekeeperBtn, screen == StudioScreenKind.Beekeeper);
+            NativeUiFactory.SetButtonHighlight(navVsCodeBtn, screen == StudioScreenKind.VSCode, VsCodeAccent);
+            NativeUiFactory.SetButtonHighlight(navRStudioBtn, screen == StudioScreenKind.RStudio, RStudioAccent);
+            NativeUiFactory.SetButtonHighlight(navBeekeeperBtn, screen == StudioScreenKind.Beekeeper, BeekeeperAccent);
 
             if (open)
             {
                 float interval = StudioWorkspaceSync.AutoSyncSeconds;
                 nextLiveSyncTime = Time.unscaledTime + (interval > 0f ? interval : 5f);
                 StudioWorkspaceSync.SavePerSaveStudioState(StudioWorkspaceSync.GetActiveSaveDirectory(), screen, embedder.EmbedMode);
-                ApplyScreenVisibility(screen);
-            }
-        }
-
-        private void ApplyScreenVisibility(StudioScreenKind screen)
-        {
-            if (useBuiltInFallback)
-            {
-                embedder.HideAll();
-                if (externalStatusPanel != null) externalStatusPanel.SetActive(false);
-                vsCodeFallback.Root.SetActive(screen == StudioScreenKind.VSCode);
-                rStudioFallback.Root.SetActive(screen == StudioScreenKind.RStudio);
-                beekeeperFallback.Root.SetActive(screen == StudioScreenKind.Beekeeper);
-
-                if (screen == StudioScreenKind.VSCode) vsCodeFallback.OnShown();
-                else if (screen == StudioScreenKind.RStudio) rStudioFallback.OnShown();
-                else if (screen == StudioScreenKind.Beekeeper) beekeeperFallback.OnShown();
-            }
-            else
-            {
-                vsCodeFallback.Root.SetActive(false);
-                rStudioFallback.Root.SetActive(false);
-                beekeeperFallback.Root.SetActive(false);
-                if (externalStatusPanel != null) externalStatusPanel.SetActive(true);
 
                 embedder.Activate(screen, out string msg);
                 if (topStatusLabel != null && !string.IsNullOrEmpty(msg))
                     topStatusLabel.text = msg;
-                RefreshExternalStatusCard(screen);
+                RefreshHostCard(screen);
             }
         }
     }

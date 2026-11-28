@@ -1,22 +1,17 @@
 #!/usr/bin/env bash
-# Builds dist/JavaFarmer.exe: ONE single self-extracting Windows .exe that holds the entire game,
-# BepInEx 5, the compiled JavaFarmer mod, and (when studios/ is present or --studios-dir is set)
-# portable VS Code (+ all 13 official language extensions), portable RStudio Desktop,
-# portable R + tidyverse (DBI, RSQLite, jsonlite), and portable Beekeeper Studio for 100% offline use.
+# Builds dist/JavaFarmer.exe: ONE single self-extracting Windows .exe that ALREADY CONTAINS:
+#   - The Farmer Was Replaced game files
+#   - Official BepInEx 5.4.23.6 (SHA-256 verified)
+#   - Compiled JavaFarmer mod (Plugin + Compiler + 10-language docs)
+#   - Portable Visual Studio Code + ALL 13 official language extensions
+#   - Portable RStudio Desktop + Portable R + tidyverse (DBI, RSQLite, jsonlite)
+#   - Portable Beekeeper Studio
+# No separate studio installation is required after building — double-click JavaFarmer.exe and play!
 #
-#   scripts/build-exe.sh [--skip-package] [--studios-dir <dir>] [--require-studios]
+#   scripts/build-exe.sh [--skip-package] [--studios-dir <dir>] [--no-studios]
 #
-# Steps: package.sh (current mod) -> fresh copy of the game files in a temp folder -> install.sh
-# (official BepInEx 5.4.23.6 + dist/) -> bundle portable studios/ (VS Code + 13 ext, RStudio,
-# portable R + tidyverse, Beekeeper Studio) -> manifest + zip -> Go launcher (src/JavaFarmer.Launcher)
-# -> launcher + zip + trailer = dist/JavaFarmer.exe.
-#
-# The game files are read from the repo root (or GAME_DIR). Requirements: bash, go >= 1.23,
-# curl, unzip (or python3), the .NET SDK (for package.sh). Optional: llvm-windres or
-# x86_64-w64-mingw32-windres, for the game icon and version info on the exe.
-# Temp files go to ${TMPDIR:-/tmp}. SOURCE_DATE_EPOCH sets the zip timestamps (default 2020-01-01).
-# DIST_DIR / ARTIFACTS_PATH / JAVAFARMER_COMPILER_PROJECT are passed on to package.sh (see there);
-# the exe is written to ${DIST_DIR:-dist}/JavaFarmer.exe.
+# By default, if studios/ is missing or incomplete, build-exe.sh automatically runs
+# scripts/fetch-portable-studios.py to download & bundle every studio inside the single .exe.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,33 +25,19 @@ OUT="$DIST_ROOT/$EXE_NAME"
 VERSION="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' "$ROOT/src/JavaFarmer.Plugin/JavaFarmer.Plugin.csproj" | head -n1)"
 VERSION="${VERSION:-0.0.0}"
 SKIP_PACKAGE=0
-STUDIOS_SRC="${STUDIOS_DIR:-}"
-REQUIRE_STUDIOS=0
+BUNDLE_STUDIOS=1
+STUDIOS_SRC="${STUDIOS_DIR:-$ROOT/studios}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-package) SKIP_PACKAGE=1 ;;
     --studios-dir) shift; STUDIOS_SRC="$1" ;;
-    --require-studios) REQUIRE_STUDIOS=1 ;;
-    -h|--help) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --no-studios) BUNDLE_STUDIOS=0 ;;
+    -h|--help) sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
 done
-
-# Auto-detect studios/ folder containing portable VS Code (+13 ext), RStudio, R + tidyverse, Beekeeper
-if [[ -z "$STUDIOS_SRC" ]]; then
-  if [[ -d "$ROOT/studios" ]]; then
-    STUDIOS_SRC="$ROOT/studios"
-  elif [[ -d "$ROOT/scripts/studios" ]]; then
-    STUDIOS_SRC="$ROOT/scripts/studios"
-  fi
-fi
-
-if [[ $REQUIRE_STUDIOS -eq 1 && ( -z "$STUDIOS_SRC" || ! -d "$STUDIOS_SRC" ) ]]; then
-  echo "error: portable studios directory not found. Run scripts/setup-studios.ps1 first or pass --studios-dir <dir>." >&2
-  exit 1
-fi
 
 # Game files copied into the exe. Nothing else from the game folder is used.
 GAME_FILES=(TheFarmerWasReplaced.exe UnityPlayer.dll UnityCrashHandler64.exe TheFarmerWasReplaced_Data MonoBleedingEdge D3D12)
@@ -66,6 +47,15 @@ for f in "${GAME_FILES[@]}"; do
     exit 1
   fi
 done
+
+# Always ensure ALL 3 portable studios (+13 VS Code extensions + R + tidyverse) are bundled inside the .exe
+if [[ $BUNDLE_STUDIOS -eq 1 ]]; then
+  echo "==> Ensuring portable VS Code (+13 ext), RStudio + R + tidyverse, and Beekeeper Studio exist in $STUDIOS_SRC"
+  python3 "$ROOT/scripts/fetch-portable-studios.py" --target "$STUDIOS_SRC"
+  [[ -f "$STUDIOS_SRC/vscode/Code.exe" ]] || { echo "error: portable VS Code missing at $STUDIOS_SRC/vscode/Code.exe" >&2; exit 1; }
+  [[ -f "$STUDIOS_SRC/rstudio/rstudio.exe" || -f "$STUDIOS_SRC/rstudio/bin/rstudio.exe" ]] || { echo "error: portable RStudio missing in $STUDIOS_SRC/rstudio" >&2; exit 1; }
+  compgen -G "$STUDIOS_SRC/beekeeper/*.exe" >/dev/null || { echo "error: portable Beekeeper Studio missing in $STUDIOS_SRC/beekeeper" >&2; exit 1; }
+fi
 
 # Host-side Go tools must not inherit a cross-compile target from the caller's shell.
 host_go() { env -u GOOS -u GOARCH CGO_ENABLED=0 go "$@"; }
@@ -109,12 +99,10 @@ PLUGIN_STAGE="$STAGE/BepInEx/plugins/JavaFarmer"
 [[ -f "$ROOT/scripts/setup-studios.ps1" ]] && cp "$ROOT/scripts/setup-studios.ps1" "$PLUGIN_STAGE/setup-studios.ps1"
 [[ -f "$ROOT/scripts/setup-studios.sh" ]] && cp "$ROOT/scripts/setup-studios.sh" "$PLUGIN_STAGE/setup-studios.sh"
 
-if [[ -n "$STUDIOS_SRC" && -d "$STUDIOS_SRC" ]]; then
-  echo "==> Bundling offline portable studios (VS Code + 13 extensions, RStudio, R + tidyverse, Beekeeper Studio) from $STUDIOS_SRC"
+if [[ $BUNDLE_STUDIOS -eq 1 ]]; then
+  echo "==> Embedding portable studios (VS Code + 13 ext, RStudio + R + tidyverse, Beekeeper Studio) into single .exe stage"
   mkdir -p "$PLUGIN_STAGE/studios"
   cp -R "$STUDIOS_SRC"/. "$PLUGIN_STAGE/studios/"
-else
-  echo "==> Note: no portable studios/ folder found; run scripts/setup-studios.ps1 before build-exe.sh (or use scripts/build-offline-exe.ps1 on Windows) to embed VS Code, RStudio + tidyverse, and Beekeeper Studio inside the single .exe."
 fi
 
 WINDRES="$(command -v llvm-windres || command -v x86_64-w64-mingw32-windres || true)"
@@ -149,7 +137,7 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "FileDescription", "The Farmer Was Replaced with JavaFarmer + Offline Studios"
+      VALUE "FileDescription", "The Farmer Was Replaced with JavaFarmer + Bundled VS Code, RStudio & Beekeeper"
       VALUE "FileVersion", "$VERSION"
       VALUE "InternalName", "JavaFarmer"
       VALUE "OriginalFilename", "$EXE_NAME"
@@ -168,19 +156,18 @@ else
   echo "warning: no llvm-windres/x86_64-w64-mingw32-windres: the exe gets no icon or version info" >&2
 fi
 
-echo "==> Building the launcher (windows/amd64)"
+echo "==> Building the launcher with native Windows extraction progress bar (windows/amd64)"
 (cd "$LAUNCHER" && env CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false \
   -ldflags "-s -w -H=windowsgui -buildid=" -o "$WORK/launcher.exe" .)
 
-echo "==> Packing everything into ONE single .exe ($OUT)"
+echo "==> Packing EVERYTHING into ONE single offline .exe ($OUT)"
 mkdir -p "$DIST_ROOT"
 (cd "$LAUNCHER" && host_go run ./cmd/jfpack -stage "$STAGE" -launcher "$WORK/launcher.exe" -out "$OUT" \
   -release "$VERSION" -mtime "${SOURCE_DATE_EPOCH:-1577836800}")
 
 SIZE="$(stat -c %s "$OUT" 2>/dev/null || stat -f %z "$OUT")"
 SHA="$(sha256sum "$OUT" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 "$OUT" | cut -d' ' -f1)"
-echo "==> Done"
+echo "==> Done (ALL-IN-ONE single offline .exe)"
 echo "    exe:    $OUT"
 echo "    size:   $SIZE bytes ($((SIZE / 1048576)) MiB)"
 echo "    sha256: $SHA"
-echo "    Add it to Steam: docs/STEAM.md"
