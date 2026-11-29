@@ -341,6 +341,7 @@ namespace JavaFarmer.Plugin.NativeUI
 
                 EnsureVsCodeWorkspaceFiles(saveDir);
                 EnsureLanguageIntelliSenseStubs(saveDir);
+                LiveFarmBridgeServer.WriteConnectionFile(saveDir);
                 EnsureRStudioWorkspaceFiles(saveDir, saveName);
                 EnsureBeekeeperWorkspaceFiles(saveDir);
 
@@ -480,6 +481,12 @@ namespace JavaFarmer.Plugin.NativeUI
                 ("python-envs.defaultPackageManager", "\"ms-python.python:pip\"", false),
                 ("java.errors.incompleteClasspath.severity", "\"ignore\"", true),
                 ("java.diagnostic.filter", "[\"**/*.java\"]", true),
+                ("java.debug.settings.enableRunDebugCodeLens", "false", true),
+                ("java.debug.settings.console", "\"internalConsole\"", true),
+                ("csharp.suppressDotnetInstallWarning", "true", true),
+                ("csharp.suppressDotnetRestoreNotification", "true", true),
+                ("dotnetAcquisitionExtension.enableTelemetry", "false", true),
+                ("dotnetAcquisitionExtension.suppressNotifications", "true", true),
                 ("r.lsp.enabled", enableRLsp ? "true" : "false", true),
                 ("r.lsp.diagnostics", enableRLsp ? "true" : "false", true),
             };
@@ -511,6 +518,7 @@ namespace JavaFarmer.Plugin.NativeUI
             {
                 ("files.autoSave", "\"afterDelay\"", false),
                 ("files.autoSaveDelay", "400", false),
+                ("files.eol", "\"\\n\"", true),
                 ("editor.autoClosingBrackets", "\"always\"", false),
                 ("editor.autoClosingQuotes", "\"always\"", false),
                 ("editor.autoClosingDelete", "\"always\"", false),
@@ -519,6 +527,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 ("java.completion.favoriteStaticMembers", "[\"JavaFarmerApi.*\", \"FarmBuiltins.*\", \"JavaFarmerApi.Entities.*\", \"JavaFarmerApi.Items.*\", \"JavaFarmerApi.Grounds.*\"]", true),
                 ("java.errors.incompleteClasspath.severity", "\"ignore\"", true),
                 ("java.diagnostic.filter", "[\"**/*.java\"]", true),
+                ("java.debug.settings.enableRunDebugCodeLens", "false", true),
                 ("python.analysis.extraPaths", "[\".\", \".javafarmer/stubs\"]", true),
                 ("python.analysis.stubPath", "\".javafarmer/stubs\"", true),
                 ("python.analysis.diagnosticSeverityOverrides", "{ \"reportUndefinedVariable\": \"none\" }", true),
@@ -609,21 +618,38 @@ namespace JavaFarmer.Plugin.NativeUI
         }
 
         /// <summary>
-        /// Materializes the built-in zero-dependency JavaFarmer VS Code language support extension
-        /// directly into extensionsDir so harvest(), plant(), move(), Entities.*, FarmDB.*, Polyglot.*,
-        /// and live mod compiler diagnostics (.javafarmer/diagnostics.json) work out-of-the-box offline.
+        /// Materializes the built-in zero-dependency JavaFarmer VS Code extension directly into extensionsDir:
+        ///  - Autocomplete, hover docs, signature help, and live diagnostics for all farm languages
+        ///  - CodeLens + Editor Title Run/Step/Stop buttons + F5 "javafarmer" debugger
+        ///  - Native VS Code Bottom Panel "The Farmer Was Replaced" (resizable/expandable like Terminal)
+        ///    streaming the live 3D farm viewport + interactive drone output & SQL terminal
         /// </summary>
         public static void EnsureJavaFarmerVsCodeExtension(string extensionsDir)
         {
             if (string.IsNullOrWhiteSpace(extensionsDir)) return;
             try
             {
-                const string folderName = "javafarmer.javafarmer-lsp-0.2.1";
+                const string version = "0.2.2";
+                const string folderName = "javafarmer.javafarmer-lsp-" + version;
                 string extFolder = Path.Combine(extensionsDir, folderName);
                 Directory.CreateDirectory(extFolder);
 
+                // Clean up older built-in extension version folders so VS Code loads v0.2.2 cleanly
+                try
+                {
+                    foreach (var oldDir in Directory.GetDirectories(extensionsDir, "javafarmer.javafarmer-lsp-*"))
+                    {
+                        if (!string.Equals(Path.GetFileName(oldDir), folderName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { Directory.Delete(oldDir, true); } catch { }
+                        }
+                    }
+                }
+                catch { }
+
                 string pkgPath = Path.Combine(extFolder, "package.json");
                 string jsPath = Path.Combine(extFolder, "extension.js");
+                string iconPath = Path.Combine(extFolder, "farm-icon.svg");
 
                 string pkgJson = BuildJavaFarmerExtensionPackageJson();
                 if (!File.Exists(pkgPath) || !string.Equals(File.ReadAllText(pkgPath), pkgJson, StringComparison.Ordinal))
@@ -633,12 +659,33 @@ namespace JavaFarmer.Plugin.NativeUI
                 if (!File.Exists(jsPath) || !string.Equals(File.ReadAllText(jsPath), extJs, StringComparison.Ordinal))
                     File.WriteAllText(jsPath, extJs, new UTF8Encoding(false));
 
-                // Register in extensions.json if an extensions manifest exists and doesn't list us yet
+                const string farmIconSvg =
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\">" +
+                    "<rect x=\"2\" y=\"9\" width=\"12\" height=\"5\" rx=\"1\" stroke=\"currentColor\" stroke-width=\"1.4\"/>" +
+                    "<path d=\"M8 9V4M8 5.5C6.5 3.5 4.2 3.5 4 5.5C5.6 6 7 6 8 5.5ZM8 4.8C9.5 2.8 11.8 2.8 12 4.8C10.4 5.3 9 5.3 8 4.8Z\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>" +
+                    "</svg>\n";
+                if (!File.Exists(iconPath) || !string.Equals(File.ReadAllText(iconPath), farmIconSvg, StringComparison.Ordinal))
+                    File.WriteAllText(iconPath, farmIconSvg, new UTF8Encoding(false));
+
+                // Register or upgrade entry in extensions.json if a manifest exists
                 string manifestPath = Path.Combine(extensionsDir, "extensions.json");
                 if (File.Exists(manifestPath))
                 {
                     string raw = File.ReadAllText(manifestPath);
-                    if (raw.IndexOf("javafarmer.javafarmer-lsp", StringComparison.OrdinalIgnoreCase) < 0)
+                    if (raw.IndexOf("javafarmer.javafarmer-lsp", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        string upgraded = System.Text.RegularExpressions.Regex.Replace(
+                            raw,
+                            @"javafarmer\.javafarmer-lsp-[0-9]+\.[0-9]+\.[0-9]+",
+                            folderName);
+                        upgraded = System.Text.RegularExpressions.Regex.Replace(
+                            upgraded,
+                            @"(""id""\s*:\s*""javafarmer\.javafarmer-lsp""[^\{\}]*""version""\s*:\s*"")[^""]+("")",
+                            "${1}" + version + "${2}");
+                        if (!string.Equals(raw, upgraded, StringComparison.Ordinal))
+                            File.WriteAllText(manifestPath, upgraded, new UTF8Encoding(false));
+                    }
+                    else
                     {
                         int closeIdx = raw.LastIndexOf(']');
                         if (closeIdx > 0)
@@ -646,7 +693,7 @@ namespace JavaFarmer.Plugin.NativeUI
                             string entry =
                                 "  {\n" +
                                 "    \"identifier\": { \"id\": \"javafarmer.javafarmer-lsp\" },\n" +
-                                "    \"version\": \"0.2.1\",\n" +
+                                "    \"version\": \"" + version + "\",\n" +
                                 "    \"location\": { \"$mid\": 1, \"path\": \"" + folderName + "\", \"scheme\": \"file\" },\n" +
                                 "    \"relativeLocation\": \"" + folderName + "\"\n" +
                                 "  }\n";
@@ -665,14 +712,118 @@ namespace JavaFarmer.Plugin.NativeUI
             return
 @"{
   ""name"": ""javafarmer-lsp"",
-  ""displayName"": ""JavaFarmer Farm API & Live Diagnostics"",
-  ""description"": ""Provides autocomplete, hover docs, signature help, and live mod compiler diagnostics for The Farmer Was Replaced across Java, Python, R, C, C++, C#, Rust, Zig, and JS."",
-  ""version"": ""0.2.1"",
+  ""displayName"": ""The Farmer Was Replaced (JavaFarmer)"",
+  ""description"": ""Provides live Farm Terminal panel, Run/Step/Stop execution in The Farmer Was Replaced, Farm API IntelliSense, and live compiler diagnostics."",
+  ""version"": ""0.2.2"",
   ""publisher"": ""javafarmer"",
   ""engines"": { ""vscode"": ""^1.80.0"" },
-  ""categories"": [""Programming Languages"", ""Linters""],
-  ""activationEvents"": [""onStartupFinished""],
-  ""main"": ""./extension.js""
+  ""categories"": [""Programming Languages"", ""Debuggers"", ""Linters""],
+  ""activationEvents"": [
+    ""onStartupFinished"",
+    ""onView:javafarmer.farmTerminalView"",
+    ""onCommand:javafarmer.runInFarm"",
+    ""onCommand:javafarmer.stopFarm"",
+    ""onCommand:javafarmer.stepFarm"",
+    ""onCommand:javafarmer.openFarmPanel"",
+    ""onDebugInitialConfigurations"",
+    ""onDebugResolve:javafarmer""
+  ],
+  ""main"": ""./extension.js"",
+  ""contributes"": {
+    ""viewsContainers"": {
+      ""panel"": [
+        {
+          ""id"": ""javafarmer-panel"",
+          ""title"": ""The Farmer Was Replaced"",
+          ""icon"": ""./farm-icon.svg""
+        }
+      ]
+    },
+    ""views"": {
+      ""javafarmer-panel"": [
+        {
+          ""type"": ""webview"",
+          ""id"": ""javafarmer.farmTerminalView"",
+          ""name"": ""The Farmer Was Replaced""
+        }
+      ]
+    },
+    ""commands"": [
+      {
+        ""command"": ""javafarmer.runInFarm"",
+        ""title"": ""Run in The Farmer Was Replaced"",
+        ""category"": ""JavaFarmer"",
+        ""icon"": ""$(play)""
+      },
+      {
+        ""command"": ""javafarmer.stepFarm"",
+        ""title"": ""Step in The Farmer Was Replaced"",
+        ""category"": ""JavaFarmer"",
+        ""icon"": ""$(debug-step-over)""
+      },
+      {
+        ""command"": ""javafarmer.stopFarm"",
+        ""title"": ""Stop Farm Drone"",
+        ""category"": ""JavaFarmer"",
+        ""icon"": ""$(debug-stop)""
+      },
+      {
+        ""command"": ""javafarmer.openFarmPanel"",
+        ""title"": ""Open Live Farm Terminal"",
+        ""category"": ""JavaFarmer"",
+        ""icon"": ""$(terminal)""
+      }
+    ],
+    ""menus"": {
+      ""editor/title"": [
+        {
+          ""command"": ""javafarmer.runInFarm"",
+          ""when"": ""editorLangId =~ /^(java|python|r|c|cpp|csharp|rust|zig|javascript|sql)$/"",
+          ""group"": ""navigation@1""
+        },
+        {
+          ""command"": ""javafarmer.stepFarm"",
+          ""when"": ""editorLangId =~ /^(java|python|r|c|cpp|csharp|rust|zig|javascript)$/"",
+          ""group"": ""navigation@2""
+        },
+        {
+          ""command"": ""javafarmer.stopFarm"",
+          ""when"": ""editorLangId =~ /^(java|python|r|c|cpp|csharp|rust|zig|javascript)$/"",
+          ""group"": ""navigation@3""
+        },
+        {
+          ""command"": ""javafarmer.openFarmPanel"",
+          ""group"": ""navigation@4""
+        }
+      ]
+    },
+    ""debuggers"": [
+      {
+        ""type"": ""javafarmer"",
+        ""label"": ""The Farmer Was Replaced"",
+        ""languages"": [""java"", ""python"", ""r"", ""c"", ""cpp"", ""csharp"", ""rust"", ""zig"", ""javascript""],
+        ""configurationAttributes"": {
+          ""launch"": {
+            ""properties"": {
+              ""program"": {
+                ""type"": ""string"",
+                ""description"": ""Farm script file to run on the drone"",
+                ""default"": ""${file}""
+              }
+            }
+          }
+        },
+        ""initialConfigurations"": [
+          {
+            ""type"": ""javafarmer"",
+            ""request"": ""launch"",
+            ""name"": ""Run in The Farmer Was Replaced"",
+            ""program"": ""${file}""
+          }
+        ]
+      }
+    ]
+  }
 }
 ";
         }
@@ -683,6 +834,8 @@ namespace JavaFarmer.Plugin.NativeUI
 @"const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
 
 const BUILTINS = [
   { name: 'harvest', sig: 'harvest() -> boolean', doc: 'Harvests the entity under the drone if ready. Returns true if harvested.' },
@@ -743,6 +896,82 @@ for (const b of BUILTINS) {
 
 const LANGUAGES = ['java', 'python', 'r', 'c', 'cpp', 'csharp', 'rust', 'zig', 'javascript'];
 
+function getWorkspaceRoot() {
+  const folders = vscode.workspace.workspaceFolders || [];
+  return folders.length > 0 ? folders[0].uri.fsPath : '';
+}
+
+function readBridgeInfo() {
+  const root = getWorkspaceRoot();
+  if (!root) return null;
+  const p = path.join(root, '.javafarmer', 'live_bridge.json');
+  try {
+    if (!fs.existsSync(p)) return null;
+    const info = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (info && info.port > 0 && info.token) return info;
+  } catch (_) {}
+  return null;
+}
+
+function httpRequest(info, method, urlPath, bodyObj, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const bodyStr = bodyObj ? JSON.stringify(bodyObj) : null;
+    const headers = { 'X-JavaFarmer-Token': info.token };
+    if (bodyStr !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(bodyStr, 'utf8');
+    }
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port: info.port,
+      path: urlPath,
+      method,
+      headers,
+      timeout: timeoutMs || 2500
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('timeout')); });
+    if (bodyStr !== null) req.write(bodyStr);
+    req.end();
+  });
+}
+
+function writeFallbackCommandFile(action, file) {
+  const root = getWorkspaceRoot();
+  if (!root) return false;
+  try {
+    const dir = path.join(root, '.javafarmer');
+    fs.mkdirSync(dir, { recursive: true });
+    const payload = file ? { action, file } : { action };
+    fs.writeFileSync(path.join(dir, 'command.json'), JSON.stringify(payload), 'utf8');
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function sendBridgeCommand(action, extra) {
+  const info = readBridgeInfo();
+  const payload = Object.assign({ action }, extra || {});
+  if (info) {
+    try {
+      const resp = await httpRequest(info, 'POST', '/cmd', payload, 3000);
+      if (resp.status >= 200 && resp.status < 300) {
+        return JSON.parse(resp.body.toString('utf8'));
+      }
+    } catch (_) {}
+  }
+  const wrote = writeFallbackCommandFile(action, payload.file);
+  return {
+    ok: wrote,
+    message: wrote ? `Sent '${action}' via file bridge (waiting for game).` : 'Could not connect to The Farmer Was Replaced.'
+  };
+}
+
 function syncModDiagnostics(collection) {
   collection.clear();
   const folders = vscode.workspace.workspaceFolders || [];
@@ -774,8 +1003,558 @@ function syncModDiagnostics(collection) {
   }
 }
 
+class FarmTerminalViewProvider {
+  constructor() {
+    this._view = null;
+    this._frameTimer = null;
+    this._stateTimer = null;
+    this._frameBusy = false;
+    this._stateBusy = false;
+    this._reqW = 640;
+    this._reqH = 360;
+    this._lastState = null;
+  }
+
+  resolveWebviewView(webviewView) {
+    this._view = webviewView;
+    webviewView.webview.options = { enableScripts: true };
+    webviewView.webview.html = this._buildHtml(webviewView.webview);
+
+    webviewView.webview.onDidReceiveMessage(async (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'viewportSize') {
+        const w = Math.max(320, Math.min(960, Math.round(Number(msg.width) || 640)));
+        const h = Math.max(180, Math.min(540, Math.round(Number(msg.height) || 360)));
+        this._reqW = w;
+        this._reqH = h;
+        return;
+      }
+      if (msg.type === 'action') {
+        await this._handleAction(msg.action, msg.file, msg.sql);
+        return;
+      }
+      if (msg.type === 'terminalInput') {
+        await this._handleTerminalLine(String(msg.line || ''));
+      }
+    });
+
+    webviewView.onDidChangeVisibility(() => {
+      if (webviewView.visible) this._startPolling();
+      else this._stopPolling();
+    });
+
+    webviewView.onDidDispose(() => {
+      this._stopPolling();
+      this._view = null;
+    });
+
+    if (webviewView.visible) this._startPolling();
+  }
+
+  postTerminalLine(kind, text) {
+    if (!this._view) return;
+    this._view.webview.postMessage({ type: 'log', kind: kind || 'info', text: String(text || '') });
+  }
+
+  async _handleAction(action, fileArg, sqlArg) {
+    let targetFile = fileArg;
+    if (!targetFile && (action === 'run' || action === 'step')) {
+      const ed = vscode.window.activeTextEditor;
+      if (ed && ed.document && ed.document.uri.scheme === 'file') {
+        if (ed.document.isDirty) {
+          try { await ed.document.save(); } catch (_) {}
+        }
+        targetFile = path.basename(ed.document.fileName);
+      }
+    }
+    const res = await sendBridgeCommand(action, { file: targetFile || '', sql: sqlArg || '' });
+    this.postTerminalLine(res.ok ? 'ok' : 'err', res.message || action);
+    if (res.output && action === 'sql') {
+      this.postTerminalLine('out', res.output);
+    }
+    this._pollStateOnce();
+  }
+
+  async _handleTerminalLine(rawLine) {
+    const line = rawLine.trim();
+    if (!line) return;
+    this.postTerminalLine('cmd', 'farm> ' + line);
+    const spaceIdx = line.indexOf(' ');
+    const cmd = (spaceIdx >= 0 ? line.slice(0, spaceIdx) : line).toLowerCase();
+    const arg = spaceIdx >= 0 ? line.slice(spaceIdx + 1).trim() : '';
+
+    if (cmd === 'help' || cmd === '?') {
+      this.postTerminalLine('info', 'Commands: run [file], stop, step, status, sql <query>, sync, pipeline, focus, clear');
+      return;
+    }
+    if (cmd === 'clear' || cmd === 'cls') {
+      if (this._view) this._view.webview.postMessage({ type: 'clearTerminal' });
+      await sendBridgeCommand('clear_logs');
+      return;
+    }
+    if (cmd === 'run') {
+      await this._handleAction('run', arg);
+      return;
+    }
+    if (cmd === 'stop') {
+      await this._handleAction('stop');
+      return;
+    }
+    if (cmd === 'step') {
+      await this._handleAction('step', arg);
+      return;
+    }
+    if (cmd === 'sync') {
+      await this._handleAction('sync');
+      return;
+    }
+    if (cmd === 'pipeline') {
+      await this._handleAction('pipeline');
+      return;
+    }
+    if (cmd === 'focus' || cmd === 'game') {
+      await this._handleAction('focus_game');
+      return;
+    }
+    if (cmd === 'sql') {
+      if (!arg) { this.postTerminalLine('err', 'Usage: sql SELECT * FROM player_resources;'); return; }
+      await this._handleAction('sql', '', arg);
+      return;
+    }
+    if (cmd === 'status') {
+      await this._pollStateOnce();
+      const s = this._lastState;
+      if (!s) { this.postTerminalLine('err', 'Not connected to The Farmer Was Replaced.'); return; }
+      const inv = Object.entries(s.resources || {}).filter(([, v]) => v > 0).map(([k, v]) => `${k}=${v}`).join(', ');
+      this.postTerminalLine('info', `Save=${s.saveName} | Grid=${s.worldSize}x${s.worldSize} | Running=${s.running} | Drone=(${s.drone?.x ?? 0},${s.drone?.y ?? 0}) | ${inv || 'empty inventory'}`);
+      return;
+    }
+    // Convenience: allow typing SELECT / WITH / PRAGMA directly as SQL
+    if (/^(select|with|pragma|show|create|insert|update|delete)\b/i.test(line)) {
+      await this._handleAction('sql', '', line);
+      return;
+    }
+    this.postTerminalLine('err', `Unknown command '${cmd}'. Type 'help' for available commands.`);
+  }
+
+  _startPolling() {
+    if (!this._frameTimer) {
+      this._frameTimer = setInterval(() => this._pollFrameOnce(), 65);
+    }
+    if (!this._stateTimer) {
+      this._stateTimer = setInterval(() => this._pollStateOnce(), 450);
+    }
+    this._pollStateOnce();
+    this._pollFrameOnce();
+  }
+
+  _stopPolling() {
+    if (this._frameTimer) { clearInterval(this._frameTimer); this._frameTimer = null; }
+    if (this._stateTimer) { clearInterval(this._stateTimer); this._stateTimer = null; }
+  }
+
+  async _pollFrameOnce() {
+    if (this._frameBusy || !this._view || !this._view.visible) return;
+    const info = readBridgeInfo();
+    if (!info) return;
+    this._frameBusy = true;
+    try {
+      const resp = await httpRequest(info, 'GET', `/frame.jpg?w=${this._reqW}&h=${this._reqH}`, null, 900);
+      if (resp.status === 200 && resp.body.length > 0 && this._view && this._view.visible) {
+        const dataUrl = 'data:image/jpeg;base64,' + resp.body.toString('base64');
+        this._view.webview.postMessage({ type: 'frame', dataUrl });
+      }
+    } catch (_) {
+    } finally {
+      this._frameBusy = false;
+    }
+  }
+
+  async _pollStateOnce() {
+    if (this._stateBusy || !this._view || !this._view.visible) return;
+    const info = readBridgeInfo();
+    if (!info) {
+      this._view.webview.postMessage({ type: 'disconnected' });
+      return;
+    }
+    this._stateBusy = true;
+    try {
+      const resp = await httpRequest(info, 'GET', '/state', null, 1200);
+      if (resp.status === 200 && resp.body.length > 0) {
+        const state = JSON.parse(resp.body.toString('utf8'));
+        this._lastState = state;
+        if (this._view && this._view.visible) {
+          this._view.webview.postMessage({ type: 'state', state });
+        }
+      }
+    } catch (_) {
+      if (this._view && this._view.visible) {
+        this._view.webview.postMessage({ type: 'disconnected' });
+      }
+    } finally {
+      this._stateBusy = false;
+    }
+  }
+
+  _buildHtml() {
+    const nonce = crypto.randomBytes(16).toString('hex');
+    return `<!DOCTYPE html>
+<html lang=""en"">
+<head>
+<meta charset=""UTF-8"" />
+<meta http-equiv=""Content-Security-Policy"" content=""default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';"" />
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: var(--vscode-panel-background, #181a1f); color: var(--vscode-foreground, #d4d4d4); font-family: var(--vscode-font-family, system-ui, sans-serif); font-size: 12px; }
+  .shell { display: flex; flex-direction: column; width: 100%; height: 100%; }
+  .toolbar { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--vscode-panel-border, #2b2f38); background: var(--vscode-editorGroupHeader-tabsBackground, #1e2128); flex-shrink: 0; flex-wrap: nowrap; overflow-x: auto; }
+  .btn { border: 1px solid var(--vscode-button-border, transparent); background: var(--vscode-button-secondaryBackground, #2c313c); color: var(--vscode-button-secondaryForeground, #e5e7eb); border-radius: 3px; padding: 3px 8px; cursor: pointer; font-size: 11px; white-space: nowrap; }
+  .btn:hover { background: var(--vscode-button-secondaryHoverBackground, #3a404f); }
+  .btn.primary { background: var(--vscode-button-background, #2f855a); color: var(--vscode-button-foreground, #ffffff); }
+  .btn.primary:hover { background: var(--vscode-button-hoverBackground, #38a169); }
+  .btn.danger { background: #7f1d1d; color: #fecaca; }
+  .btn.danger:hover { background: #991b1b; }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #6b7280; flex-shrink: 0; }
+  .status-dot.running { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+  .status-dot.step { background: #f59e0b; }
+  .meta { font-size: 11px; color: var(--vscode-descriptionForeground, #9ca3af); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hud { margin-left: auto; display: flex; gap: 8px; font-family: var(--vscode-editor-font-family, monospace); font-size: 11px; color: var(--vscode-descriptionForeground, #a3b1c6); white-space: nowrap; }
+  .split { flex: 1; display: flex; flex-direction: row; min-height: 0; min-width: 0; }
+  .split.stacked { flex-direction: column; }
+  .viewport-pane { flex: 1.15; min-width: 180px; min-height: 110px; position: relative; background: #0f1318; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  .viewport-pane img { width: 100%; height: 100%; object-fit: contain; display: block; image-rendering: auto; }
+  .placeholder { position: absolute; color: #94a3b8; font-size: 12px; text-align: center; padding: 12px; pointer-events: none; }
+  .divider { width: 5px; cursor: col-resize; background: var(--vscode-panel-border, #2b2f38); flex-shrink: 0; }
+  .split.stacked .divider { width: 100%; height: 5px; cursor: row-resize; }
+  .divider:hover { background: var(--vscode-focusBorder, #3b82f6); }
+  .term-pane { flex: 0.85; min-width: 180px; min-height: 90px; display: flex; flex-direction: column; background: var(--vscode-terminal-background, #111317); font-family: var(--vscode-editor-font-family, Consolas, monospace); font-size: 12px; }
+  .term-log { flex: 1; overflow-y: auto; padding: 6px 8px; white-space: pre-wrap; word-break: break-word; line-height: 1.4; }
+  .line-cmd { color: #60a5fa; }
+  .line-ok { color: #4ade80; }
+  .line-err { color: #f87171; }
+  .line-out { color: #e2e8f0; }
+  .line-info { color: #94a3b8; }
+  .term-input-row { display: flex; align-items: center; border-top: 1px solid var(--vscode-panel-border, #252932); padding: 4px 8px; gap: 6px; background: #0c0e12; }
+  .prompt { color: #4ade80; font-weight: 600; user-select: none; }
+  .term-input { flex: 1; background: transparent; border: none; outline: none; color: var(--vscode-terminal-foreground, #f1f5f9); font-family: inherit; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class=""shell"">
+  <div class=""toolbar"">
+    <span id=""dot"" class=""status-dot""></span>
+    <button id=""btnRun"" class=""btn primary"" title=""Save & Run active file on farm drone"">&#9654; Run</button>
+    <button id=""btnStep"" class=""btn"" title=""Step execution"">&#9655; Step</button>
+    <button id=""btnStop"" class=""btn danger"" title=""Stop drone"">&#9632; Stop</button>
+    <button id=""btnFocus"" class=""btn"" title=""Return to full The Farmer Was Replaced window"">Full Game</button>
+    <button id=""btnLayout"" class=""btn"" title=""Toggle side-by-side / stacked layout"">Layout</button>
+    <button id=""btnClear"" class=""btn"" title=""Clear terminal output"">Clear</button>
+    <span id=""statusText"" class=""meta"">Connecting to farm...</span>
+    <div id=""hudStats"" class=""hud""></div>
+  </div>
+  <div id=""split"" class=""split"">
+    <div id=""viewportPane"" class=""viewport-pane"">
+      <img id=""farmImg"" alt=""Live 3D Farm"" />
+      <div id=""placeholder"" class=""placeholder"">Live 3D view of The Farmer Was Replaced will appear here.<br/>Click &#9654; Run or press F5 on any script.</div>
+    </div>
+    <div id=""divider"" class=""divider"" title=""Drag to resize Farm View and Terminal""></div>
+    <div id=""termPane"" class=""term-pane"">
+      <div id=""termLog"" class=""term-log""></div>
+      <div class=""term-input-row"">
+        <span class=""prompt"">farm&gt;</span>
+        <input id=""termInput"" class=""term-input"" type=""text"" placeholder=""run, stop, step, status, sql SELECT * FROM crops, clear, help"" />
+      </div>
+    </div>
+  </div>
+</div>
+<script nonce=""${nonce}"">
+(function() {
+  const vscode = acquireVsCodeApi();
+  const dot = document.getElementById('dot');
+  const statusText = document.getElementById('statusText');
+  const hudStats = document.getElementById('hudStats');
+  const farmImg = document.getElementById('farmImg');
+  const placeholder = document.getElementById('placeholder');
+  const viewportPane = document.getElementById('viewportPane');
+  const termPane = document.getElementById('termPane');
+  const termLog = document.getElementById('termLog');
+  const termInput = document.getElementById('termInput');
+  const split = document.getElementById('split');
+  const divider = document.getElementById('divider');
+
+  let lastGameOutput = '';
+  let lastEventKey = '';
+  const history = [];
+  let histIdx = -1;
+
+  function appendLine(kind, text) {
+    if (!text) return;
+    const div = document.createElement('div');
+    div.className = 'line-' + (kind || 'info');
+    div.textContent = text;
+    termLog.appendChild(div);
+    while (termLog.childNodes.length > 350) termLog.removeChild(termLog.firstChild);
+    termLog.scrollTop = termLog.scrollHeight;
+  }
+
+  appendLine('info', 'The Farmer Was Replaced — Live Farm Terminal ready. Type ""help"" or click Run.');
+
+  document.getElementById('btnRun').addEventListener('click', () => vscode.postMessage({ type: 'action', action: 'run' }));
+  document.getElementById('btnStep').addEventListener('click', () => vscode.postMessage({ type: 'action', action: 'step' }));
+  document.getElementById('btnStop').addEventListener('click', () => vscode.postMessage({ type: 'action', action: 'stop' }));
+  document.getElementById('btnFocus').addEventListener('click', () => vscode.postMessage({ type: 'action', action: 'focus_game' }));
+  document.getElementById('btnClear').addEventListener('click', () => {
+    termLog.textContent = '';
+    lastGameOutput = '';
+    vscode.postMessage({ type: 'action', action: 'clear_logs' });
+  });
+  document.getElementById('btnLayout').addEventListener('click', () => {
+    split.classList.toggle('stacked');
+    viewportPane.style.flex = '1.15';
+    termPane.style.flex = '0.85';
+  });
+
+  // Draggable split divider so user can resize Farm View vs Terminal freely
+  let dragging = false;
+  divider.addEventListener('mousedown', (e) => { dragging = true; e.preventDefault(); });
+  window.addEventListener('mouseup', () => { dragging = false; });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const rect = split.getBoundingClientRect();
+    if (split.classList.contains('stacked')) {
+      const ratio = Math.max(0.2, Math.min(0.85, (e.clientY - rect.top) / Math.max(1, rect.height)));
+      viewportPane.style.flex = String(ratio);
+      termPane.style.flex = String(1 - ratio);
+    } else {
+      const ratio = Math.max(0.2, Math.min(0.85, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      viewportPane.style.flex = String(ratio);
+      termPane.style.flex = String(1 - ratio);
+    }
+  });
+
+  // Report viewport pixel dimensions on panel resize/maximize so stream stays crisp
+  if (typeof ResizeObserver !== 'undefined') {
+    let resizeTimer = null;
+    new ResizeObserver(() => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        const r = viewportPane.getBoundingClientRect();
+        if (r.width > 80 && r.height > 60) {
+          vscode.postMessage({ type: 'viewportSize', width: Math.round(r.width), height: Math.round(r.height) });
+        }
+      }, 150);
+    }).observe(viewportPane);
+  }
+
+  termInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const val = termInput.value;
+      termInput.value = '';
+      if (val.trim()) {
+        history.push(val);
+        histIdx = history.length;
+        vscode.postMessage({ type: 'terminalInput', line: val });
+      }
+    } else if (e.key === 'ArrowUp' && history.length > 0) {
+      e.preventDefault();
+      histIdx = Math.max(0, histIdx - 1);
+      termInput.value = history[histIdx] || '';
+    } else if (e.key === 'ArrowDown' && history.length > 0) {
+      e.preventDefault();
+      histIdx = Math.min(history.length, histIdx + 1);
+      termInput.value = histIdx < history.length ? history[histIdx] : '';
+    }
+  });
+
+  window.addEventListener('message', (ev) => {
+    const msg = ev.data;
+    if (!msg) return;
+    if (msg.type === 'frame' && msg.dataUrl) {
+      farmImg.src = msg.dataUrl;
+      placeholder.style.display = 'none';
+      return;
+    }
+    if (msg.type === 'log') {
+      appendLine(msg.kind, msg.text);
+      return;
+    }
+    if (msg.type === 'clearTerminal') {
+      termLog.textContent = '';
+      lastGameOutput = '';
+      return;
+    }
+    if (msg.type === 'disconnected') {
+      dot.className = 'status-dot';
+      statusText.textContent = 'Waiting for The Farmer Was Replaced...';
+      return;
+    }
+    if (msg.type === 'state' && msg.state) {
+      const s = msg.state;
+      dot.className = 'status-dot' + (s.running ? (s.stepMode ? ' step' : ' running') : '');
+      statusText.textContent = (s.running ? (s.stepMode ? 'Step: ' : 'Running: ') : 'Idle: ') + (s.activeFile || 'main');
+      const res = s.resources || {};
+      const parts = [
+        '(' + ((s.drone && s.drone.x) || 0) + ',' + ((s.drone && s.drone.y) || 0) + ')',
+        (s.worldSize || 1) + 'x' + (s.worldSize || 1)
+      ];
+      for (const k of ['hay', 'wood', 'carrot', 'pumpkin', 'gold', 'power']) {
+        if (typeof res[k] === 'number' && res[k] > 0) parts.push(k + ':' + res[k]);
+      }
+      hudStats.textContent = parts.join('  ');
+
+      if (typeof s.output === 'string' && s.output !== lastGameOutput) {
+        if (s.output.startsWith(lastGameOutput) && lastGameOutput.length > 0) {
+          const delta = s.output.slice(lastGameOutput.length).trim();
+          if (delta) appendLine('out', delta);
+        } else if (s.output.trim()) {
+          appendLine('out', s.output.trim());
+        }
+        lastGameOutput = s.output;
+      }
+
+      if (Array.isArray(s.events) && s.events.length > 0) {
+        const newest = s.events[s.events.length - 1];
+        if (newest && newest !== lastEventKey) {
+          lastEventKey = newest;
+          appendLine(newest.includes('[error]') ? 'err' : 'info', newest);
+        }
+      }
+    }
+  });
+})();
+</script>
+</body>
+</html>`;
+  }
+}
+
+class FarmDebugAdapter {
+  constructor(onRun) {
+    this._onRun = onRun;
+    this._onDidSendMessage = new vscode.EventEmitter();
+    this.onDidSendMessage = this._onDidSendMessage.event;
+  }
+  handleMessage(msg) {
+    if (!msg || msg.type !== 'request') return;
+    if (msg.command === 'initialize') {
+      this._onDidSendMessage.fire({ seq: 0, type: 'response', request_seq: msg.seq, success: true, command: msg.command, body: {} });
+      this._onDidSendMessage.fire({ seq: 0, type: 'event', event: 'initialized' });
+    } else if (msg.command === 'launch') {
+      const prog = msg.arguments && msg.arguments.program ? msg.arguments.program : '';
+      Promise.resolve(this._onRun(prog)).finally(() => {
+        this._onDidSendMessage.fire({ seq: 0, type: 'response', request_seq: msg.seq, success: true, command: msg.command });
+        this._onDidSendMessage.fire({ seq: 0, type: 'event', event: 'terminated' });
+      });
+    } else {
+      this._onDidSendMessage.fire({ seq: 0, type: 'response', request_seq: msg.seq, success: true, command: msg.command });
+    }
+  }
+  dispose() {
+    this._onDidSendMessage.dispose();
+  }
+}
+
 function activate(context) {
   const selector = LANGUAGES.map((language) => ({ scheme: 'file', language }));
+  const panelProvider = new FarmTerminalViewProvider();
+
+  const viewReg = vscode.window.registerWebviewViewProvider('javafarmer.farmTerminalView', panelProvider, {
+    webviewOptions: { retainContextWhenHidden: true }
+  });
+
+  async function runInFarm(fileArg) {
+    let targetFile = '';
+    if (typeof fileArg === 'string' && fileArg.trim()) {
+      targetFile = path.basename(fileArg.trim());
+    } else {
+      const editor = vscode.window.activeTextEditor;
+      if (editor && editor.document && editor.document.uri.scheme === 'file') {
+        if (editor.document.isDirty) {
+          try { await editor.document.save(); } catch (_) {}
+        }
+        targetFile = path.basename(editor.document.fileName);
+      }
+    }
+    try {
+      await vscode.commands.executeCommand('javafarmer.farmTerminalView.focus');
+    } catch (_) {}
+    const res = await sendBridgeCommand('run', { file: targetFile });
+    panelProvider.postTerminalLine(res.ok ? 'ok' : 'err', res.message || ('Running ' + (targetFile || 'main')));
+    if (!res.ok) {
+      vscode.window.showWarningMessage('The Farmer Was Replaced: ' + (res.message || 'Could not start script'));
+    }
+  }
+
+  async function stepFarm() {
+    const editor = vscode.window.activeTextEditor;
+    let targetFile = '';
+    if (editor && editor.document && editor.document.uri.scheme === 'file') {
+      if (editor.document.isDirty) { try { await editor.document.save(); } catch (_) {} }
+      targetFile = path.basename(editor.document.fileName);
+    }
+    try { await vscode.commands.executeCommand('javafarmer.farmTerminalView.focus'); } catch (_) {}
+    const res = await sendBridgeCommand('step', { file: targetFile });
+    panelProvider.postTerminalLine(res.ok ? 'ok' : 'err', res.message || 'Stepped farm');
+  }
+
+  async function stopFarm() {
+    const res = await sendBridgeCommand('stop');
+    panelProvider.postTerminalLine(res.ok ? 'ok' : 'err', res.message || 'Stopped farm');
+  }
+
+  const cmdRun = vscode.commands.registerCommand('javafarmer.runInFarm', () => runInFarm());
+  const cmdStep = vscode.commands.registerCommand('javafarmer.stepFarm', () => stepFarm());
+  const cmdStop = vscode.commands.registerCommand('javafarmer.stopFarm', () => stopFarm());
+  const cmdOpen = vscode.commands.registerCommand('javafarmer.openFarmPanel', async () => {
+    try { await vscode.commands.executeCommand('javafarmer.farmTerminalView.focus'); } catch (_) {}
+  });
+
+  const debugConfigProvider = vscode.debug.registerDebugConfigurationProvider('javafarmer', {
+    provideDebugConfigurations() {
+      return [{
+        type: 'javafarmer',
+        request: 'launch',
+        name: 'Run in The Farmer Was Replaced',
+        program: '${file}'
+      }];
+    },
+    resolveDebugConfiguration(_folder, config) {
+      if (!config || !config.type) {
+        return {
+          type: 'javafarmer',
+          request: 'launch',
+          name: 'Run in The Farmer Was Replaced',
+          program: '${file}'
+        };
+      }
+      return config;
+    }
+  });
+
+  const debugAdapterFactory = vscode.debug.registerDebugAdapterDescriptorFactory('javafarmer', {
+    createDebugAdapterDescriptor() {
+      return new vscode.DebugAdapterInlineImplementation(new FarmDebugAdapter(runInFarm));
+    }
+  });
+
+  const codeLensProvider = vscode.languages.registerCodeLensProvider(selector, {
+    provideCodeLenses(document) {
+      let targetLine = 0;
+      for (let i = 0; i < Math.min(document.lineCount, 120); i++) {
+        const text = document.lineAt(i).text;
+        if (/\b(void\s+main\s*\(|def\s+main\s*\(|fn\s+main\s*\(|int\s+main\s*\(|function\s+main\s*\()/.test(text)) {
+          targetLine = i;
+          break;
+        }
+      }
+      const range = new vscode.Range(targetLine, 0, targetLine, 0);
+      return [
+        new vscode.CodeLens(range, { title: '$(play) Run in The Farmer Was Replaced', command: 'javafarmer.runInFarm' }),
+        new vscode.CodeLens(range, { title: '$(debug-step-over) Step', command: 'javafarmer.stepFarm' }),
+        new vscode.CodeLens(range, { title: '$(debug-stop) Stop', command: 'javafarmer.stopFarm' })
+      ];
+    }
+  });
 
   const completionProvider = vscode.languages.registerCompletionItemProvider(
     selector,
@@ -850,7 +1629,11 @@ function activate(context) {
   watcher.onDidDelete(() => syncModDiagnostics(diagCollection));
   syncModDiagnostics(diagCollection);
 
-  context.subscriptions.push(completionProvider, hoverProvider, sigProvider, diagCollection, watcher);
+  context.subscriptions.push(
+    viewReg, cmdRun, cmdStep, cmdStop, cmdOpen,
+    debugConfigProvider, debugAdapterFactory, codeLensProvider,
+    completionProvider, hoverProvider, sigProvider, diagCollection, watcher
+  );
 }
 
 function deactivate() {}
@@ -947,6 +1730,48 @@ module.exports = { activate, deactivate };
             {
                 File.WriteAllText(tasksFile, BuildVsCodeTasksJson(), new UTF8Encoding(false));
             }
+
+            // .vscode/launch.json: wires F5 / Run & Debug directly to "type": "javafarmer" so VS Code
+            // never tries to launch a broken JVM debuggee in terminal (and auto-replaces auto-generated "type": "java" configs).
+            EnsureVsCodeLaunchJson(vscodeDir);
+        }
+
+        public static string BuildVsCodeLaunchJson()
+        {
+            return
+@"{
+  ""version"": ""0.2.0"",
+  ""configurations"": [
+    {
+      ""type"": ""javafarmer"",
+      ""request"": ""launch"",
+      ""name"": ""Run in The Farmer Was Replaced"",
+      ""program"": ""${file}""
+    }
+  ]
+}
+";
+        }
+
+        public static void EnsureVsCodeLaunchJson(string vscodeDir)
+        {
+            if (string.IsNullOrWhiteSpace(vscodeDir)) return;
+            try
+            {
+                Directory.CreateDirectory(vscodeDir);
+                string launchPath = Path.Combine(vscodeDir, "launch.json");
+                bool needsWrite = !File.Exists(launchPath);
+                if (!needsWrite)
+                {
+                    string existing = File.ReadAllText(launchPath);
+                    // Replace if missing javafarmer config (e.g. auto-generated broken vscjava.vscode-java-debug launch.json)
+                    if (existing.IndexOf("\"javafarmer\"", StringComparison.OrdinalIgnoreCase) < 0)
+                        needsWrite = true;
+                }
+                if (needsWrite)
+                    File.WriteAllText(launchPath, BuildVsCodeLaunchJson(), new UTF8Encoding(false));
+            }
+            catch { }
         }
 
         public static string BuildVsCodeTasksJson()
@@ -1138,7 +1963,10 @@ clear <- function() invisible(NULL)
 -- resource_history, drone_actions, polyglot_bus, harvest_log
 ");
 
-            WriteIfMissing(Path.Combine(stubsDir, "farm.d.ts"),
+            // Optional language stubs are generated ONLY when the save actually contains user files in that language.
+            // Critically, creating FarmBuiltins.cs unconditionally in a Java/Python save triggers ms-dotnettools.csharp
+            // to attempt downloading .NET 10 online and spam ".NET SDK cannot be located" errors!
+            EnsureConditionalStub(saveDir, stubsDir, "farm.d.ts", new[] { "*.js", "*.ts" },
 @"// JavaFarmer IntelliSense Declarations for JavaScript / TypeScript
 declare const North: string, East: string, South: string, West: string;
 declare const Entities: Record<string, string>;
@@ -1158,7 +1986,7 @@ declare function numItems(item: string): number;
 declare function getCompanion(): [string, [number, number]] | null;
 ");
 
-            WriteIfMissing(Path.Combine(stubsDir, "farm.h"),
+            EnsureConditionalStub(saveDir, stubsDir, "farm.h", new[] { "*.c" },
 @"/* JavaFarmer IntelliSense Header for C */
 #ifndef JAVAFARMER_FARM_H
 #define JAVAFARMER_FARM_H
@@ -1177,7 +2005,7 @@ int num_items(int item);
 #endif
 ");
 
-            WriteIfMissing(Path.Combine(stubsDir, "farm.hpp"),
+            EnsureConditionalStub(saveDir, stubsDir, "farm.hpp", new[] { "*.cpp", "*.cc", "*.cxx" },
 @"// JavaFarmer IntelliSense Header for C++
 #pragma once
 bool can_harvest();
@@ -1193,7 +2021,7 @@ double get_water();
 int num_items(int item);
 ");
 
-            WriteIfMissing(Path.Combine(stubsDir, "FarmBuiltins.cs"),
+            EnsureConditionalStub(saveDir, stubsDir, "FarmBuiltins.cs", new[] { "*.cs" },
 @"// JavaFarmer IntelliSense Stubs for C#
 public static class FarmBuiltins {
     public static bool CanHarvest() => false;
@@ -1210,7 +2038,7 @@ public static class FarmBuiltins {
 }
 ");
 
-            WriteIfMissing(Path.Combine(stubsDir, "farm.rs"),
+            EnsureConditionalStub(saveDir, stubsDir, "farm.rs", new[] { "*.rs" },
 @"// JavaFarmer IntelliSense Stubs for Rust
 pub fn can_harvest() -> bool { false }
 pub fn harvest() -> bool { false }
@@ -1225,7 +2053,7 @@ pub fn get_water() -> f64 { 0.0 }
 pub fn num_items(_item: &str) -> i32 { 0 }
 ");
 
-            WriteIfMissing(Path.Combine(stubsDir, "farm.zig"),
+            EnsureConditionalStub(saveDir, stubsDir, "farm.zig", new[] { "*.zig" },
 @"// JavaFarmer IntelliSense Stubs for Zig
 pub fn canHarvest() bool { return false; }
 pub fn harvest() bool { return false; }
@@ -1239,6 +2067,33 @@ pub fn getWorldSize() i32 { return 6; }
 pub fn getWater() f64 { return 0.0; }
 pub fn numItems(_: anytype) i32 { return 0; }
 ");
+        }
+
+        public static void EnsureConditionalStub(string saveDir, string stubsDir, string stubFileName, string[] patterns, string content)
+        {
+            string stubPath = Path.Combine(stubsDir, stubFileName);
+            bool hasUserFiles = false;
+            try
+            {
+                foreach (var pat in patterns)
+                {
+                    if (Directory.GetFiles(saveDir, pat, SearchOption.TopDirectoryOnly).Length > 0)
+                    {
+                        hasUserFiles = true;
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            if (hasUserFiles)
+            {
+                WriteIfMissing(stubPath, content);
+            }
+            else if (File.Exists(stubPath))
+            {
+                try { File.Delete(stubPath); } catch { }
+            }
         }
 
         private static void WriteIfMissing(string path, string content)

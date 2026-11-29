@@ -128,16 +128,77 @@ namespace JavaFarmer.Plugin
             public string FileName => Module + Extension;
         }
 
+        private static readonly Dictionary<string, DateTime> lastGameWriteUtcByPath =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        private static string NormalizeLf(string text)
+        {
+            return (text ?? "").Replace("\r\n", "\n").Replace("\r", "\n");
+        }
+
+        /// <summary>
+        /// Returns true when writing <paramref name="windowText"/> to disk would be redundant (same normalized content)
+        /// or would clobber a newer save made in an external studio (such as VS Code).
+        /// </summary>
+        public static bool ShouldSkipDiskRewrite(
+            string existingDiskText,
+            string windowText,
+            bool externalEditorActive = false,
+            DateTime? diskMtimeUtc = null,
+            DateTime? lastGameWriteUtc = null)
+        {
+            if (existingDiskText != null &&
+                string.Equals(NormalizeLf(existingDiskText), NormalizeLf(windowText), StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (externalEditorActive && diskMtimeUtc.HasValue && lastGameWriteUtc.HasValue &&
+                diskMtimeUtc.Value > lastGameWriteUtc.Value.AddMilliseconds(250))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
         /// <summary>
         /// Writes every window as &lt;module&gt;&lt;ext&gt; (save + backup folder, through the game's WriteFilesSafely), then deletes
         /// the code files of windows that are no longer open, or whose extension changed. Stub files, __builtins__.py and
         /// files with unknown extensions are never deleted. Returns the deleted file names.
         /// </summary>
         public static List<string> WriteCodeFiles(IReadOnlyList<CodeFile> files, ICollection<string> openWindowNames, string savePath, string backupPath,
-            Action<FileInfo, FileInfo, string> writeSafely)
+            Action<FileInfo, FileInfo, string> writeSafely, bool externalEditorActive = false)
         {
             foreach (var f in files)
-                writeSafely(new FileInfo(Path.Combine(backupPath, f.FileName)), new FileInfo(Path.Combine(savePath, f.FileName)), f.Text ?? "");
+            {
+                string saveFilePath = Path.Combine(savePath, f.FileName);
+                string text = f.Text ?? "";
+                bool skipSaveRewrite = false;
+                try
+                {
+                    if (File.Exists(saveFilePath))
+                    {
+                        string diskText = File.ReadAllText(saveFilePath);
+                        DateTime diskMtime = File.GetLastWriteTimeUtc(saveFilePath);
+                        DateTime? lastWrite = lastGameWriteUtcByPath.TryGetValue(saveFilePath, out var lw) ? (DateTime?)lw : null;
+                        skipSaveRewrite = ShouldSkipDiskRewrite(diskText, text, externalEditorActive, diskMtime, lastWrite);
+                    }
+                }
+                catch { }
+
+                if (!skipSaveRewrite)
+                {
+                    writeSafely(new FileInfo(Path.Combine(backupPath, f.FileName)), new FileInfo(saveFilePath), text);
+                    try
+                    {
+                        lastGameWriteUtcByPath[saveFilePath] = File.Exists(saveFilePath)
+                            ? File.GetLastWriteTimeUtc(saveFilePath)
+                            : DateTime.UtcNow;
+                    }
+                    catch { }
+                }
+            }
             var deleted = new List<string>();
             var expected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var f in files) expected[f.Module] = f.FileName;
@@ -166,13 +227,14 @@ namespace JavaFarmer.Plugin
                     var m = AccessTools.Method(typeof(Saver), "WriteFilesSafely", new[] { typeof(FileInfo), typeof(FileInfo), typeof(string) });
                     writeSafelyGame = (Action<FileInfo, FileInfo, string>)Delegate.CreateDelegate(typeof(Action<FileInfo, FileInfo, string>), m);
                 }
+                bool studioActive = NativeUI.NativeStudioHost.ActiveScreen != NativeUI.StudioScreenKind.None;
                 var files = new List<CodeFile>();
                 foreach (var cw in workspace.codeWindows.Values)
                 {
                     if (ReferenceEquals(cw, null)) continue;
                     string ext = FileLanguages.ExtensionOf(cw.fileName);
                     string text = cw.CodeInput != null ? (cw.CodeInput.text ?? "") : "";
-                    if (Editor.EditorSettings.AutoFormatOnSave)
+                    if (!studioActive && Editor.EditorSettings.AutoFormatOnSave)
                     {
                         string formatted = Editor.CodeFormatter.FormatByExtension(text, ext);
                         if (!string.Equals(formatted, text, StringComparison.Ordinal))
@@ -183,7 +245,7 @@ namespace JavaFarmer.Plugin
                     }
                     files.Add(new CodeFile(cw.fileName, ext, text));
                 }
-                WriteCodeFiles(files, workspace.openWindows.Keys.ToList(), savePath, backupPath, writeSafelyGame);
+                WriteCodeFiles(files, workspace.openWindows.Keys.ToList(), savePath, backupPath, writeSafelyGame, studioActive);
                 var builtins = new FileInfo(Path.Combine(savePath, "__builtins__.py"));
                 if (!builtins.Exists)
                 {
@@ -213,6 +275,26 @@ namespace JavaFarmer.Plugin
             return string.Equals(FileLanguages.ExtensionOf(module), Path.GetExtension(fileName), StringComparison.OrdinalIgnoreCase) ? module : null;
         }
 
+        private static string ReadAllTextWithRetry(string path)
+        {
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var sr = new StreamReader(fs))
+                    {
+                        return NormalizeLf(sr.ReadToEnd());
+                    }
+                }
+                catch (IOException) when (attempt < 3)
+                {
+                    Thread.Sleep(25);
+                }
+            }
+            return NormalizeLf(File.ReadAllText(path));
+        }
+
         /// <summary>Prefix replacing Saver.OnFileChanged (file watcher thread).</summary>
         public static bool OnFileChangedPrefix(FileSystemEventArgs e)
         {
@@ -225,7 +307,7 @@ namespace JavaFarmer.Plugin
                     codeToUpdateRef = AccessTools.StaticFieldRefAccess<List<(string, string)>>(AccessTools.Field(typeof(Saver), "codeToUpdate"));
                     codeToUpdateMutexRef = AccessTools.StaticFieldRefAccess<Mutex>(AccessTools.Field(typeof(Saver), "codeToUpdateMutex"));
                 }
-                string text = File.ReadAllText(e.FullPath);
+                string text = ReadAllTextWithRetry(e.FullPath);
                 var mutex = codeToUpdateMutexRef();
                 mutex.WaitOne();
                 try { codeToUpdateRef().Add((module, text)); }

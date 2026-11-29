@@ -19,8 +19,8 @@ namespace JavaFarmer.Plugin
     {
         public const string Guid = "javafarmer.plugin";
         public const string Name = "JavaFarmer";
-        public const string Version = "0.2.1";
-        public const string BuildStamp = "2026.11.28-studio-fixes";
+        public const string Version = "0.2.2";
+        public const string BuildStamp = "2026.11.28-vscode-farm-terminal";
         public static string FullVersionLabel => "v" + Version + " (" + BuildStamp + ")";
         public static string InstalledDllTimestamp { get; private set; } = "";
 

@@ -5,7 +5,7 @@
     <AssemblyName>JavaFarmer.Plugin</AssemblyName>
     <RootNamespace>JavaFarmer.Plugin</RootNamespace>
     <Nullable>disable</Nullable>
-    <Version>0.2.1</Version>
+    <Version>0.2.2</Version>
     <!-- BepInEx packages live on the BepInEx feed. -->
     <RestoreAdditionalProjectSources>https://nuget.bepinex.dev/v3/index.json</RestoreAdditionalProjectSources>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>

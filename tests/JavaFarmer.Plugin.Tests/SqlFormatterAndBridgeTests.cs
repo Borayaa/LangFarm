@@ -293,12 +293,17 @@ namespace JavaFarmer.Plugin.Tests
             Assert.Contains("\"terminal.integrated.windowsUseConptyDll\": true", userWithRAndPy);
             Assert.Contains("\"terminal.integrated.defaultProfile.windows\": \"Command Prompt\"", userWithRAndPy);
             Assert.Contains("\"java.diagnostic.filter\": [\"**/*.java\"]", userWithRAndPy);
+            Assert.Contains("\"java.debug.settings.enableRunDebugCodeLens\": false", userWithRAndPy);
+            Assert.Contains("\"csharp.suppressDotnetInstallWarning\": true", userWithRAndPy);
+            Assert.Contains("\"dotnetAcquisitionExtension.suppressNotifications\": true", userWithRAndPy);
             Assert.Equal(userWithRAndPy, StudioWorkspaceSync.MergeVsCodeUserSettingsJson(userWithRAndPy, @"C:\studios\r\bin\x64\R.exe", true, @"C:\studios\python\python.exe"));
 
             string upgradedWs = StudioWorkspaceSync.MergeVsCodeWorkspaceSettingsJson(dirtyWorkspace);
+            Assert.Contains("\"files.eol\": \"\\n\"", upgradedWs);
             Assert.Contains("\"java.project.sourcePaths\"", upgradedWs);
             Assert.Contains("\"java.completion.favoriteStaticMembers\"", upgradedWs);
             Assert.Contains("\"java.diagnostic.filter\": [\"**/*.java\"]", upgradedWs);
+            Assert.Contains("\"java.debug.settings.enableRunDebugCodeLens\": false", upgradedWs);
             Assert.Contains("\"python.analysis.extraPaths\"", upgradedWs);
             Assert.DoesNotContain("extensions.autoUpdate", upgradedWs);
             Assert.Equal(upgradedWs, StudioWorkspaceSync.MergeVsCodeWorkspaceSettingsJson(upgradedWs));
@@ -307,15 +312,44 @@ namespace JavaFarmer.Plugin.Tests
             try
             {
                 Directory.CreateDirectory(tempExtRoot);
+                Directory.CreateDirectory(Path.Combine(tempExtRoot, "javafarmer.javafarmer-lsp-0.2.1"));
                 File.WriteAllText(Path.Combine(tempExtRoot, "extensions.json"), "[\n  {\"identifier\":{\"id\":\"redhat.java\"}}\n]\n");
                 StudioWorkspaceSync.EnsureJavaFarmerVsCodeExtension(tempExtRoot);
-                string extDir = Path.Combine(tempExtRoot, "javafarmer.javafarmer-lsp-0.2.1");
+                string extDir = Path.Combine(tempExtRoot, "javafarmer.javafarmer-lsp-0.2.2");
+                Assert.False(Directory.Exists(Path.Combine(tempExtRoot, "javafarmer.javafarmer-lsp-0.2.1")));
                 Assert.True(File.Exists(Path.Combine(extDir, "package.json")));
+                Assert.True(File.Exists(Path.Combine(extDir, "farm-icon.svg")));
+                string pkgJson = File.ReadAllText(Path.Combine(extDir, "package.json"));
+                Assert.Contains("javafarmer-panel", pkgJson);
+                Assert.Contains("javafarmer.farmTerminalView", pkgJson);
+                Assert.Contains("\"type\": \"javafarmer\"", pkgJson);
                 string extJs = File.ReadAllText(Path.Combine(extDir, "extension.js"));
                 Assert.Contains("harvest", extJs);
                 Assert.Contains("diagnostics.json", extJs);
+                Assert.Contains("FarmTerminalViewProvider", extJs);
+                Assert.Contains("FarmDebugAdapter", extJs);
                 string manifest = File.ReadAllText(Path.Combine(tempExtRoot, "extensions.json"));
-                Assert.Contains("javafarmer.javafarmer-lsp", manifest);
+                Assert.Contains("javafarmer.javafarmer-lsp-0.2.2", manifest);
+
+                // launch.json auto-upgrades broken "type": "java" debug configs to "type": "javafarmer"
+                string vscodeDir = Path.Combine(tempExtRoot, ".vscode");
+                Directory.CreateDirectory(vscodeDir);
+                File.WriteAllText(Path.Combine(vscodeDir, "launch.json"), "{\"version\":\"0.2.0\",\"configurations\":[{\"type\":\"java\",\"request\":\"launch\",\"name\":\"Current File\"}]}");
+                StudioWorkspaceSync.EnsureVsCodeLaunchJson(vscodeDir);
+                string launchJson = File.ReadAllText(Path.Combine(vscodeDir, "launch.json"));
+                Assert.Contains("\"type\": \"javafarmer\"", launchJson);
+                Assert.Contains("Run in The Farmer Was Replaced", launchJson);
+
+                // Conditional C# stub is deleted when save has no user .cs files (prevents .NET 10 install errors)
+                string stubsDir = Path.Combine(tempExtRoot, ".javafarmer", "stubs");
+                Directory.CreateDirectory(stubsDir);
+                string staleCs = Path.Combine(stubsDir, "FarmBuiltins.cs");
+                File.WriteAllText(staleCs, "// stale");
+                StudioWorkspaceSync.EnsureConditionalStub(tempExtRoot, stubsDir, "FarmBuiltins.cs", new[] { "*.cs" }, "// stub");
+                Assert.False(File.Exists(staleCs));
+                File.WriteAllText(Path.Combine(tempExtRoot, "bot.cs"), "void main() {}");
+                StudioWorkspaceSync.EnsureConditionalStub(tempExtRoot, stubsDir, "FarmBuiltins.cs", new[] { "*.cs" }, "// stub");
+                Assert.True(File.Exists(staleCs));
             }
             finally
             {
@@ -345,6 +379,67 @@ namespace JavaFarmer.Plugin.Tests
             string tasksJson = StudioWorkspaceSync.BuildVsCodeTasksJson();
             Assert.Contains("cmd.exe", tasksJson);
             Assert.DoesNotContain("powershell", tasksJson, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void SaveFiles_SkipsRedundantOrNewerExternalDiskWrites_AndLiveFarmBridgeParsesRequestsSecurely()
+        {
+            // 1. SaveFiles conflict guard: identical normalized LF/CRLF content skips touching disk mtime
+            Assert.True(SaveFiles.ShouldSkipDiskRewrite("void main() {\r\n    harvest();\r\n}", "void main() {\n    harvest();\n}"));
+            Assert.False(SaveFiles.ShouldSkipDiskRewrite("void main() {\n    harvest();\n}", "void main() {\n    plant(Entities.Carrot);\n}", externalEditorActive: false));
+
+            // When VS Code is active and saved a newer file than the game's last write, do not clobber it
+            DateTime t0 = new DateTime(2026, 11, 28, 12, 0, 0, DateTimeKind.Utc);
+            Assert.True(SaveFiles.ShouldSkipDiskRewrite("new vscode edit", "stale window text", externalEditorActive: true, diskMtimeUtc: t0.AddSeconds(2), lastGameWriteUtc: t0));
+            Assert.False(SaveFiles.ShouldSkipDiskRewrite("older disk text", "newer game text", externalEditorActive: true, diskMtimeUtc: t0, lastGameWriteUtc: t0));
+
+            // 2. LiveFarmBridgeServer pure HTTP parsing, constant-time auth, clamping, and JSON state formatting
+            string tok = LiveFarmBridgeServer.GenerateSessionToken();
+            Assert.Equal(64, tok.Length);
+            Assert.True(LiveFarmBridgeServer.ConstantTimeEquals(tok, tok));
+            Assert.False(LiveFarmBridgeServer.ConstantTimeEquals(tok, tok.Substring(0, 63) + (tok[63] == '0' ? '1' : '0')));
+            Assert.False(LiveFarmBridgeServer.ConstantTimeEquals("", tok));
+
+            var req = LiveFarmBridgeServer.ParseHttpRequest(
+                "POST /cmd?token=abc HTTP/1.1\r\nHost: 127.0.0.1\r\nX-JavaFarmer-Token: secret123\r\nContent-Length: 27\r\n\r\n{\"action\":\"run\",\"file\":\"main.java\"}");
+            Assert.NotNull(req);
+            Assert.Equal("POST", req.Method);
+            Assert.Equal("/cmd", req.Path);
+            Assert.Equal("abc", req.Query["token"]);
+            Assert.Equal("secret123", req.Headers["X-JavaFarmer-Token"]);
+            Assert.Contains("\"action\":\"run\"", req.Body);
+
+            var dimsLow = LiveFarmBridgeServer.ClampFrameDimensions(100, 50);
+            Assert.Equal(320, dimsLow.Width);
+            Assert.Equal(180, dimsLow.Height);
+            var dimsHigh = LiveFarmBridgeServer.ClampFrameDimensions(3840, 2160);
+            Assert.Equal(960, dimsHigh.Width);
+            Assert.Equal(540, dimsHigh.Height);
+
+            byte[] respBytes = LiveFarmBridgeServer.BuildHttpResponse(200, "OK", "application/json", Encoding.UTF8.GetBytes("{\"ok\":true}"));
+            string respText = Encoding.UTF8.GetString(respBytes);
+            Assert.Contains("HTTP/1.1 200 OK", respText);
+            Assert.Contains("Cache-Control: no-store", respText);
+            Assert.Contains("X-Content-Type-Options: nosniff", respText);
+            Assert.DoesNotContain("Access-Control-Allow-Origin: *", respText);
+
+            string stateJson = LiveFarmBridgeServer.FormatStateJson(
+                isRunning: true,
+                stepMode: false,
+                activeFile: "main.java",
+                saveName: "Save0",
+                worldSize: 6,
+                droneX: 2,
+                droneY: 4,
+                droneCount: 1,
+                resources: new System.Collections.Generic.Dictionary<string, double> { ["hay"] = 42, ["wood"] = 17 },
+                liveOutput: "hello \"farm\"\nline2",
+                events: new[] { "[run] main.java" },
+                diagnostics: Array.Empty<string>());
+            Assert.Contains("\"running\":true", stateJson);
+            Assert.Contains("\"activeFile\":\"main.java\"", stateJson);
+            Assert.Contains("\"hay\":42", stateJson);
+            Assert.Contains("hello \\\"farm\\\"\\nline2", stateJson);
         }
     }
 }

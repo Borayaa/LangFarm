@@ -110,6 +110,7 @@ namespace JavaFarmer.Plugin.NativeUI
 
         private void OnDestroy()
         {
+            LiveFarmBridgeServer.Stop();
             StudioMemoryPreloader.StopAndRelease();
             installer.Dispose();
             embedder.Dispose();
@@ -120,6 +121,7 @@ namespace JavaFarmer.Plugin.NativeUI
 
         private void OnApplicationQuit()
         {
+            LiveFarmBridgeServer.Stop();
             StudioMemoryPreloader.StopAndRelease();
             installer.Dispose();
             embedder.Dispose();
@@ -127,6 +129,12 @@ namespace JavaFarmer.Plugin.NativeUI
 
         private void Update()
         {
+            if (!LiveFarmBridgeServer.IsRunning)
+                LiveFarmBridgeServer.EnsureStarted();
+
+            if (ActiveScreen != StudioScreenKind.None || LiveFarmBridgeServer.HasRecentFrameSubscriber)
+                Application.runInBackground = true;
+
             if (hudBtnVsCode == null && Time.unscaledTime >= nextAttachAttempt)
             {
                 nextAttachAttempt = Time.unscaledTime + 0.5f;
@@ -150,6 +158,7 @@ namespace JavaFarmer.Plugin.NativeUI
                     SyncWorkspaceNow();
                     initialPrewarmTriggered = false;
                 }
+                LiveFarmBridgeServer.WriteConnectionFile(saveDir);
                 if (StudioWorkspaceSync.TryLoadPerSaveStudioState(saveDir, out var savedMode))
                     embedder.EmbedMode = savedMode;
             }
@@ -191,7 +200,8 @@ namespace JavaFarmer.Plugin.NativeUI
                 }
             }
 
-            // Poll VS Code commands, RStudio/Beekeeper writeback, breakpoints, 3D tile highlights & plot HUD
+            // Poll VS Code commands, live HTTP bridge commands, writeback, breakpoints, 3D tile highlights & plot HUD
+            LiveFarmBridgeServer.ProcessPendingCommandsOnMainThread();
             StudioBridgeService.Tick();
             farmHudOverlay.Tick(ActiveScreen != StudioScreenKind.None);
 
@@ -210,6 +220,11 @@ namespace JavaFarmer.Plugin.NativeUI
                     SyncWorkspaceAsync();
                 }
             }
+        }
+
+        private void LateUpdate()
+        {
+            LiveFarmBridgeServer.CaptureFrameIfRequestedOnMainThread();
         }
 
         private void SyncWorkspaceNow()

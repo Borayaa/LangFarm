@@ -40,18 +40,16 @@ namespace JavaFarmer.Plugin.NativeUI
         private static DateTime lastWritebackCsvUtc = DateTime.MinValue;
         private static DateTime lastBreakpointsUtc = DateTime.MinValue;
 
-        private static readonly MethodInfo mStartExecution =
-            FindMethodSilent(typeof(MainSim), "StartExecution", new[] { typeof(CodeWindow), typeof(bool) })
-            ?? FindMethodSilent(typeof(MainSim), "StartCodeWindow")
-            ?? FindMethodSilent(typeof(MainSim), "RunCodeWindow");
+        private static readonly object eventsLock = new object();
+        private static readonly List<string> bridgeEvents = new List<string>();
+        private const int MaxBridgeEvents = 80;
 
-        private static readonly MethodInfo mStopExecution =
-            FindMethodSilent(typeof(MainSim), "StopExecution", Type.EmptyTypes)
-            ?? FindMethodSilent(typeof(MainSim), "StopCode", Type.EmptyTypes);
-
-        private static readonly FieldInfo fCodeWindowBreakpoints =
-            FindFieldSilent(typeof(CodeWindow), "breakpoints")
-            ?? FindFieldSilent(typeof(CodeWindow), "breakPoints");
+        private static readonly FieldInfo fCodeWindowDirty = FindFieldSilent(typeof(CodeWindow), "dirty");
+        private static readonly FieldInfo fCodeWindowErrorString = FindFieldSilent(typeof(CodeWindow), "errorString");
+        private static readonly FieldInfo fCodeWindowParseException = FindFieldSilent(typeof(CodeWindow), "parseException");
+        private static readonly FieldInfo fCodeWindowBreakpointPanel = FindFieldSilent(typeof(CodeWindow), "breakpointPanel");
+        private static readonly FieldInfo fBreakPointPanelLines = FindFieldSilent(typeof(BreakPointPanel), "breakpointLines");
+        private static readonly FieldInfo fMainSimActiveCode = FindFieldSilent(typeof(MainSim), "activeCodeWindow");
 
         internal static MethodInfo FindMethodSilent(Type type, string name, Type[] paramTypes = null)
         {
@@ -120,6 +118,67 @@ namespace JavaFarmer.Plugin.NativeUI
             lastBreakpointsUtc = DateTime.MinValue;
             lastExportedDebugPayload = "";
             lock (diagLock) activeDiagnostics.Clear();
+            lock (eventsLock) bridgeEvents.Clear();
+        }
+
+        public static void AppendBridgeEvent(string tag, string message)
+        {
+            if (string.IsNullOrWhiteSpace(message)) return;
+            string line = "[" + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "] [" + (tag ?? "farm") + "] " + CleanRichText(message);
+            lock (eventsLock)
+            {
+                bridgeEvents.Add(line);
+                if (bridgeEvents.Count > MaxBridgeEvents)
+                    bridgeEvents.RemoveRange(0, bridgeEvents.Count - MaxBridgeEvents);
+            }
+        }
+
+        public static List<string> GetRecentBridgeEvents()
+        {
+            lock (eventsLock) return new List<string>(bridgeEvents);
+        }
+
+        public static string GetLiveGameOutput()
+        {
+            try
+            {
+                string raw = global::Logger.GetOutputString() ?? "";
+                return CleanRichText(raw);
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        public static void ClearTerminalOutput()
+        {
+            lock (eventsLock) bridgeEvents.Clear();
+            try { global::Logger.Clear(); } catch { }
+        }
+
+        public static List<string> GetActiveDiagnosticMessages()
+        {
+            var result = new List<string>();
+            lock (diagLock)
+            {
+                foreach (var d in activeDiagnostics.Values)
+                    result.Add(d.FileName + ":" + d.Line + ":" + d.Column + " [" + d.Severity + "] " + d.Message);
+            }
+            return result;
+        }
+
+        public static string GetActiveCodeFileName()
+        {
+            try
+            {
+                var ms = MainSim.Inst;
+                var cw = ms != null ? fMainSimActiveCode?.GetValue(ms) as CodeWindow : null;
+                if (cw != null && !string.IsNullOrEmpty(cw.fileName))
+                    return cw.fileName + FileLanguages.ExtensionOf(cw.fileName);
+            }
+            catch { }
+            return "main" + FileLanguages.ExtensionOf("main");
         }
 
         /// <summary>Polled from NativeStudioHost.Update() on the Unity main thread.</summary>
@@ -160,6 +219,7 @@ namespace JavaFarmer.Plugin.NativeUI
                     UpdatedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
                 };
             }
+            AppendBridgeEvent(severity ?? "error", fileName + ":" + Math.Max(1, line) + " " + CleanRichText(message ?? ""));
             WriteDiagnosticsFiles();
         }
 
@@ -234,6 +294,14 @@ namespace JavaFarmer.Plugin.NativeUI
                         StopDroneExecution(out string stopMsg);
                         LastStatusMessage = stopMsg;
                         break;
+                    case "step":
+                        StepDroneExecution(file, out string stepMsg);
+                        LastStatusMessage = stepMsg;
+                        break;
+                    case "focus_game":
+                        NativeStudioHost.OpenScreen(StudioScreenKind.None);
+                        LastStatusMessage = "Focused full game window.";
+                        break;
                     case "pipeline":
                         RunPolyglotPipeline(out string pipeMsg);
                         LastStatusMessage = pipeMsg;
@@ -241,6 +309,10 @@ namespace JavaFarmer.Plugin.NativeUI
                     case "sync":
                         StudioWorkspaceSync.SyncAll(out string syncMsg);
                         LastStatusMessage = syncMsg;
+                        break;
+                    case "clear_logs":
+                        ClearTerminalOutput();
+                        LastStatusMessage = "Cleared farm output.";
                         break;
                 }
             }
@@ -250,7 +322,134 @@ namespace JavaFarmer.Plugin.NativeUI
             }
         }
 
+        private static CodeWindow ResolveAndReloadCodeWindow(Workspace ws, string fileNameOrPath, out string fullFileName)
+        {
+            fullFileName = "main";
+            string saveDir = StudioWorkspaceSync.GetActiveSaveDirectory();
+
+            // Reload any open code windows whose files exist on disk so imported helpers are always fresh
+            foreach (var cw in ws.codeWindows.Values)
+            {
+                if (cw == null || string.IsNullOrEmpty(cw.fileName) || cw.CodeInput == null) continue;
+                try
+                {
+                    string ext = FileLanguages.ExtensionOf(cw.fileName);
+                    string diskPath = Path.Combine(saveDir, cw.fileName + ext);
+                    if (IsPathWithinDirectory(diskPath, saveDir) && File.Exists(diskPath))
+                    {
+                        string diskText = File.ReadAllText(diskPath).Replace("\r\n", "\n").Replace("\r", "\n");
+                        if (!string.Equals(cw.CodeInput.text, diskText, StringComparison.Ordinal))
+                        {
+                            cw.CodeInput.text = diskText;
+                            try { fCodeWindowDirty?.SetValue(cw, true); } catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            string module = string.IsNullOrWhiteSpace(fileNameOrPath)
+                ? null
+                : Path.GetFileNameWithoutExtension(fileNameOrPath.Trim());
+
+            CodeWindow target = null;
+            if (!string.IsNullOrEmpty(module))
+            {
+                foreach (var cw in ws.codeWindows.Values)
+                {
+                    if (cw != null && string.Equals(cw.fileName, module, StringComparison.OrdinalIgnoreCase))
+                    {
+                        target = cw;
+                        break;
+                    }
+                }
+            }
+            if (target == null)
+            {
+                foreach (var cw in ws.codeWindows.Values)
+                {
+                    if (cw != null && string.Equals(cw.fileName, "main", StringComparison.OrdinalIgnoreCase))
+                    {
+                        target = cw;
+                        break;
+                    }
+                }
+            }
+            if (target == null)
+                target = ws.codeWindows.Values.FirstOrDefault(w => w != null);
+
+            if (target != null)
+                fullFileName = target.fileName + FileLanguages.ExtensionOf(target.fileName);
+
+            return target;
+        }
+
         public static bool RunFileOnDrone(string fileNameOrPath, out string status)
+        {
+            status = "";
+            try
+            {
+                var ms = MainSim.Inst;
+                var ws = ms?.workspace;
+                if (ms == null || ws == null || ws.codeWindows == null)
+                {
+                    status = "No active farm workspace loaded. Load a save in The Farmer Was Replaced first.";
+                    AppendBridgeEvent("warn", status);
+                    return false;
+                }
+
+                CodeWindow target = ResolveAndReloadCodeWindow(ws, fileNameOrPath, out string fullFileName);
+                if (target == null)
+                {
+                    status = "No code window found for '" + (fileNameOrPath ?? "main") + "'.";
+                    AppendBridgeEvent("error", status);
+                    return false;
+                }
+
+                // Always stop any prior execution first so clicking Run restarts cleanly with fresh edits
+                if (ms.IsExecuting())
+                    ms.StopMainExecution();
+                ms.StepByStepMode = false;
+
+                try { fCodeWindowDirty?.SetValue(target, true); } catch { }
+                ClearDiagnostic(fullFileName);
+
+                Node syntaxTree = target.Parse();
+                if (syntaxTree == null)
+                {
+                    string err = "";
+                    try
+                    {
+                        var pex = fCodeWindowParseException?.GetValue(target) as Exception;
+                        err = pex != null ? pex.Message : (fCodeWindowErrorString?.GetValue(target) as string ?? "");
+                    }
+                    catch { }
+                    err = CleanRichText(err);
+                    status = string.IsNullOrWhiteSpace(err)
+                        ? ("Compile/parse error in " + fullFileName + ".")
+                        : ("Compile error in " + fullFileName + ": " + err);
+                    AppendBridgeEvent("error", status);
+                    Log.Warn("[StudioBridge] " + status);
+                    return false;
+                }
+
+                ms.StartMainExecution(target, syntaxTree);
+                FarmSqliteEngine.Instance.RecordDroneAction(0, "vscode_run", 0, 0, target.fileName);
+                status = "Running " + fullFileName + " on farm drone.";
+                AppendBridgeEvent("run", status);
+                Log.Info("[StudioBridge] " + status);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                status = "Run failed: " + ex.Message;
+                AppendBridgeEvent("error", status);
+                Log.Warn("[StudioBridge] " + status);
+                return false;
+            }
+        }
+
+        public static bool StepDroneExecution(string fileNameOrPath, out string status)
         {
             status = "";
             try
@@ -263,68 +462,41 @@ namespace JavaFarmer.Plugin.NativeUI
                     return false;
                 }
 
-                string module = string.IsNullOrWhiteSpace(fileNameOrPath)
-                    ? null
-                    : Path.GetFileNameWithoutExtension(fileNameOrPath.Trim());
-
-                CodeWindow target = null;
-                if (!string.IsNullOrEmpty(module))
+                if (ms.IsExecuting())
                 {
-                    foreach (var cw in ws.codeWindows.Values)
-                    {
-                        if (cw != null && string.Equals(cw.fileName, module, StringComparison.OrdinalIgnoreCase))
-                        {
-                            target = cw;
-                            break;
-                        }
-                    }
+                    ms.StepByStepMode = true;
+                    ms.NextExecutionStep();
+                    status = "Stepped farm drone execution.";
+                    AppendBridgeEvent("step", status);
+                    return true;
                 }
-                if (target == null)
-                    target = ws.codeWindows.Values.FirstOrDefault(w => w != null);
 
+                CodeWindow target = ResolveAndReloadCodeWindow(ws, fileNameOrPath, out string fullFileName);
                 if (target == null)
                 {
-                    status = "No code window found for '" + (fileNameOrPath ?? "main") + "'.";
+                    status = "No code window found to step.";
                     return false;
                 }
 
-                // Reload latest text from disk if VS Code just saved it (confined strictly to saveDir)
-                try
+                try { fCodeWindowDirty?.SetValue(target, true); } catch { }
+                Node syntaxTree = target.Parse();
+                if (syntaxTree == null)
                 {
-                    string saveDir = StudioWorkspaceSync.GetActiveSaveDirectory();
-                    string ext = FileLanguages.ExtensionOf(target.fileName);
-                    string diskPath = Path.Combine(saveDir, target.fileName + ext);
-                    if (IsPathWithinDirectory(diskPath, saveDir) && File.Exists(diskPath) && target.CodeInput != null)
-                        target.CodeInput.text = File.ReadAllText(diskPath).Replace("\r\n", "\n");
-                }
-                catch { }
-
-                // Invoke CodeWindow.Run / Execute or MainSim execution starter
-                var runBtnMethod = FindMethodSilent(typeof(CodeWindow), "StartExecution", Type.EmptyTypes)
-                    ?? FindMethodSilent(typeof(CodeWindow), "Run", Type.EmptyTypes)
-                    ?? FindMethodSilent(typeof(CodeWindow), "ToggleExecution", Type.EmptyTypes);
-
-                if (runBtnMethod != null)
-                {
-                    runBtnMethod.Invoke(target, null);
-                }
-                else if (mStartExecution != null)
-                {
-                    var ps = mStartExecution.GetParameters();
-                    if (ps.Length == 2) mStartExecution.Invoke(ms, new object[] { target, false });
-                    else if (ps.Length == 1) mStartExecution.Invoke(ms, new object[] { target });
-                    else mStartExecution.Invoke(ms, null);
+                    status = "Compile error in " + fullFileName + " — cannot step.";
+                    AppendBridgeEvent("error", status);
+                    return false;
                 }
 
-                FarmSqliteEngine.Instance.RecordDroneAction(0, "vscode_run", 0, 0, target.fileName);
-                status = "Running " + target.fileName + FileLanguages.ExtensionOf(target.fileName) + " on farm drone.";
-                Log.Info("[StudioBridge] " + status);
+                ms.StepByStepMode = true;
+                ms.StartMainExecution(target, syntaxTree);
+                status = "Started step-by-step execution on " + fullFileName + ".";
+                AppendBridgeEvent("step", status);
                 return true;
             }
             catch (Exception ex)
             {
-                status = "Run failed: " + ex.Message;
-                Log.Warn("[StudioBridge] " + status);
+                status = "Step failed: " + ex.Message;
+                AppendBridgeEvent("error", status);
                 return false;
             }
         }
@@ -337,25 +509,19 @@ namespace JavaFarmer.Plugin.NativeUI
                 var ms = MainSim.Inst;
                 if (ms == null) { status = "No active farm."; return false; }
 
-                if (mStopExecution != null)
-                {
-                    mStopExecution.Invoke(ms, null);
-                }
-                else
-                {
-                    var sim = FindFieldSilent(typeof(MainSim), "sim")?.GetValue(ms) as Simulation;
-                    var stopM = sim != null ? FindMethodSilent(sim.GetType(), "StopExecution", Type.EmptyTypes) : null;
-                    stopM?.Invoke(sim, null);
-                }
+                ms.StepByStepMode = false;
+                ms.StopMainExecution();
 
                 FarmSqliteEngine.Instance.RecordDroneAction(0, "vscode_stop", 0, 0, "stopped");
                 status = "Stopped farm drone execution.";
+                AppendBridgeEvent("stop", status);
                 Log.Info("[StudioBridge] " + status);
                 return true;
             }
             catch (Exception ex)
             {
                 status = "Stop failed: " + ex.Message;
+                AppendBridgeEvent("error", status);
                 return false;
             }
         }
@@ -619,25 +785,27 @@ namespace JavaFarmer.Plugin.NativeUI
                 lastBreakpointsUtc = mtime;
 
                 var ws = MainSim.Inst?.workspace;
-                if (ws == null || ws.codeWindows == null || fCodeWindowBreakpoints == null) return;
+                if (ws == null || ws.codeWindows == null || fCodeWindowBreakpointPanel == null || fBreakPointPanelLines == null) return;
 
                 string raw = File.ReadAllText(bpPath);
                 // Format: {"main.java": [4, 9], "farm.R": [3]}
                 foreach (Match m in Regex.Matches(raw, @"""([^""]+)""\s*:\s*\[([^\]]*)\]"))
                 {
                     string mod = Path.GetFileNameWithoutExtension(m.Groups[1].Value);
-                    var lines = new HashSet<int>();
+                    var lines = new List<int>();
                     foreach (Match num in Regex.Matches(m.Groups[2].Value, @"\d+"))
-                        if (int.TryParse(num.Value, out int ln)) lines.Add(ln);
+                        if (int.TryParse(num.Value, out int ln) && ln > 0 && !lines.Contains(ln - 1)) lines.Add(ln - 1);
+                    lines.Sort();
 
                     foreach (var cw in ws.codeWindows.Values)
                     {
                         if (cw != null && string.Equals(cw.fileName, mod, StringComparison.OrdinalIgnoreCase))
                         {
-                            if (fCodeWindowBreakpoints.GetValue(cw) is HashSet<int> set)
+                            var panel = fCodeWindowBreakpointPanel.GetValue(cw);
+                            if (panel != null && fBreakPointPanelLines.GetValue(panel) is List<int> list)
                             {
-                                set.Clear();
-                                foreach (var ln in lines) set.Add(ln);
+                                list.Clear();
+                                list.AddRange(lines);
                             }
                         }
                     }
@@ -654,23 +822,38 @@ namespace JavaFarmer.Plugin.NativeUI
                 if (ms == null) return;
 
                 string callStack = "";
-                try { callStack = ms.GetCallStack() ?? ""; } catch { }
+                try
+                {
+                    var frames = ms.GetCallStack();
+                    if (frames != null && frames.Count > 0)
+                    {
+                        var names = new List<string>(frames.Count);
+                        foreach (var f in frames)
+                        {
+                            string fn = f.func != null ? f.func.ToString() : "frame";
+                            names.Add(fn);
+                        }
+                        callStack = string.Join(" -> ", names);
+                    }
+                }
+                catch { }
 
                 var body = new StringBuilder();
                 body.Append("  \"call_stack\": \"").Append(EscapeJson(CleanRichText(callStack))).AppendLine("\",");
                 body.AppendLine("  \"breakpoints\": {");
 
                 var ws = ms.workspace;
-                if (ws != null && ws.codeWindows != null && fCodeWindowBreakpoints != null)
+                if (ws != null && ws.codeWindows != null && fCodeWindowBreakpointPanel != null && fBreakPointPanelLines != null)
                 {
                     var entries = new List<string>();
                     foreach (var cw in ws.codeWindows.Values)
                     {
                         if (cw == null || string.IsNullOrEmpty(cw.fileName)) continue;
-                        if (fCodeWindowBreakpoints.GetValue(cw) is HashSet<int> set && set.Count > 0)
+                        var panel = fCodeWindowBreakpointPanel.GetValue(cw);
+                        if (panel != null && fBreakPointPanelLines.GetValue(panel) is List<int> list && list.Count > 0)
                         {
                             string fname = cw.fileName + FileLanguages.ExtensionOf(cw.fileName);
-                            entries.Add("    \"" + EscapeJson(fname) + "\": [" + string.Join(", ", set.OrderBy(x => x)) + "]");
+                            entries.Add("    \"" + EscapeJson(fname) + "\": [" + string.Join(", ", list.Select(x => x + 1).OrderBy(x => x)) + "]");
                         }
                     }
                     body.AppendLine(string.Join(",\n", entries));
