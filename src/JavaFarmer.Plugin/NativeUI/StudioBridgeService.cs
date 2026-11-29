@@ -12,6 +12,7 @@ using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using HarmonyLib;
 using JavaFarmer.Plugin.Sql;
 using UnityEngine;
@@ -63,17 +64,28 @@ namespace JavaFarmer.Plugin.NativeUI
             return dir;
         }
 
+        private static readonly object pipelineLock = new object();
+        private static bool pipelineRunning;
+        private static bool hasPendingPipelineCompletion;
+        private static int pendingPipelineSqlCount;
+        private static int pendingPipelineRCount;
+        private static string pendingPipelineSaveDir;
+        private static string lastExportedDebugPayload = "";
+
         public static void ResetForSaveSwitch()
         {
             lastWritebackJsonUtc = DateTime.MinValue;
             lastWritebackCsvUtc = DateTime.MinValue;
             lastBreakpointsUtc = DateTime.MinValue;
+            lastExportedDebugPayload = "";
             lock (diagLock) activeDiagnostics.Clear();
         }
 
         /// <summary>Polled from NativeStudioHost.Update() on the Unity main thread.</summary>
         public static void Tick()
         {
+            CompletePendingPipelineOnMainThread();
+
             if (Time.unscaledTime >= nextPollTime)
             {
                 nextPollTime = Time.unscaledTime + 0.35f;
@@ -85,7 +97,8 @@ namespace JavaFarmer.Plugin.NativeUI
             if (Time.unscaledTime >= nextDebugSyncTime)
             {
                 nextDebugSyncTime = Time.unscaledTime + 1.0f;
-                ExportDebugState();
+                if (NativeStudioHost.ActiveScreen != StudioScreenKind.None)
+                    ExportDebugState();
             }
         }
 
@@ -310,12 +323,21 @@ namespace JavaFarmer.Plugin.NativeUI
 
         public static bool RunPolyglotPipeline(out string status)
         {
+            lock (pipelineLock)
+            {
+                if (pipelineRunning)
+                {
+                    status = "Pipeline is already running in background...";
+                    LastStatusMessage = status;
+                    return true;
+                }
+                pipelineRunning = true;
+            }
+
             try
             {
                 string saveDir = StudioWorkspaceSync.GetActiveSaveDirectory();
                 int sqlCount = 0;
-                int rCount = 0;
-                string javaTarget = null;
 
                 // Stage 1: Execute any .sql files in saveDir against FarmSqliteEngine and publish summary to polyglot_bus
                 foreach (var sqlFile in Directory.GetFiles(saveDir, "*.sql").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
@@ -343,7 +365,7 @@ namespace JavaFarmer.Plugin.NativeUI
                     }
                 }
 
-                // Stage 2: Sync farm.sqlite so R scripts / RStudio immediately see Stage 1 output, then check for .R scripts
+                // Stage 2: Sync farm.sqlite so R scripts immediately see Stage 1 output, then run .R scripts off the main thread
                 StudioWorkspaceSync.SyncAll(out _);
                 var rFiles = Directory.GetFiles(saveDir, "*.R")
                     .Concat(Directory.GetFiles(saveDir, "*.r"))
@@ -353,13 +375,25 @@ namespace JavaFarmer.Plugin.NativeUI
                     .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
-                // Run R scripts via bundled/system Rscript if available (non-blocking short run) or mark ready
                 string rscriptExe = FindRscriptExecutable();
-                foreach (var rf in rFiles)
+                string rLib = StudioWorkspaceSync.GetBundledRLibraryDir();
+                string rHome = StudioWorkspaceSync.GetBundledRHomeDir();
+
+                if (rFiles.Count == 0 || string.IsNullOrEmpty(rscriptExe))
                 {
-                    rCount++;
-                    if (!string.IsNullOrEmpty(rscriptExe))
+                    lock (pipelineLock) pipelineRunning = false;
+                    FinalizePipelineStage3(saveDir, sqlCount, rFiles.Count, out status);
+                    return true;
+                }
+
+                // Execute R scripts asynchronously on ThreadPool so Unity never freezes during WaitForExit!
+                int capturedSqlCount = sqlCount;
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    int executedR = 0;
+                    foreach (var rf in rFiles)
                     {
+                        executedR++;
                         try
                         {
                             var psi = new System.Diagnostics.ProcessStartInfo
@@ -370,9 +404,7 @@ namespace JavaFarmer.Plugin.NativeUI
                                 UseShellExecute = false,
                                 CreateNoWindow = true
                             };
-                            string rLib = StudioWorkspaceSync.GetBundledRLibraryDir();
                             if (!string.IsNullOrEmpty(rLib)) psi.EnvironmentVariables["R_LIBS_USER"] = rLib;
-                            string rHome = StudioWorkspaceSync.GetBundledRHomeDir();
                             if (!string.IsNullOrEmpty(rHome)) psi.EnvironmentVariables["R_HOME"] = rHome;
                             using (var proc = System.Diagnostics.Process.Start(psi))
                             {
@@ -385,12 +417,54 @@ namespace JavaFarmer.Plugin.NativeUI
                         }
                         catch { }
                     }
-                }
 
-                // Ingest any writeback produced by Stage 2 R scripts immediately
-                PollPolyglotWriteback();
+                    lock (pipelineLock)
+                    {
+                        pendingPipelineSaveDir = saveDir;
+                        pendingPipelineSqlCount = capturedSqlCount;
+                        pendingPipelineRCount = executedR;
+                        hasPendingPipelineCompletion = true;
+                        pipelineRunning = false;
+                    }
+                });
 
-                // Stage 3: Trigger the primary .java farm script on the active drone
+                status = "Running pipeline (" + sqlCount + " SQL -> " + rFiles.Count + " R scripts)...";
+                LastStatusMessage = status;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                lock (pipelineLock) pipelineRunning = false;
+                status = "Pipeline error: " + ex.Message;
+                LastStatusMessage = status;
+                return false;
+            }
+        }
+
+        private static void CompletePendingPipelineOnMainThread()
+        {
+            string saveDir;
+            int sqlCount;
+            int rCount;
+            lock (pipelineLock)
+            {
+                if (!hasPendingPipelineCompletion) return;
+                hasPendingPipelineCompletion = false;
+                saveDir = pendingPipelineSaveDir;
+                sqlCount = pendingPipelineSqlCount;
+                rCount = pendingPipelineRCount;
+            }
+            FinalizePipelineStage3(saveDir, sqlCount, rCount, out _);
+        }
+
+        private static void FinalizePipelineStage3(string saveDir, int sqlCount, int rCount, out string status)
+        {
+            // Ingest any writeback produced by Stage 2 R scripts immediately
+            PollPolyglotWriteback();
+
+            string javaTarget = null;
+            try
+            {
                 var javaFiles = Directory.GetFiles(saveDir, "*.java")
                     .Where(f => !Path.GetFileName(f).Equals("JavaFarmerApi.java", StringComparison.OrdinalIgnoreCase) &&
                                 !Path.GetFileName(f).Equals("FarmBuiltins.java", StringComparison.OrdinalIgnoreCase))
@@ -403,19 +477,13 @@ namespace JavaFarmer.Plugin.NativeUI
                     javaTarget = Path.GetFileName(javaFiles[0]);
                     RunFileOnDrone(javaTarget, out _);
                 }
+            }
+            catch { }
 
-                StudioWorkspaceSync.SyncAll(out _);
-                status = "Pipeline complete: " + sqlCount + " SQL -> " + rCount + " R -> " + (javaTarget ?? "no .java file");
-                LastStatusMessage = status;
-                Log.Info("[StudioBridge] " + status);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                status = "Pipeline error: " + ex.Message;
-                LastStatusMessage = status;
-                return false;
-            }
+            StudioWorkspaceSync.SyncAllAsync();
+            status = "Pipeline complete: " + sqlCount + " SQL -> " + rCount + " R -> " + (javaTarget ?? "no .java file");
+            LastStatusMessage = status;
+            Log.Info("[StudioBridge] " + status);
         }
 
         private static string FindRscriptExecutable()
@@ -547,11 +615,9 @@ namespace JavaFarmer.Plugin.NativeUI
                 string callStack = "";
                 try { callStack = ms.GetCallStack() ?? ""; } catch { }
 
-                var sb = new StringBuilder();
-                sb.AppendLine("{");
-                sb.Append("  \"updated_utc\": \"").Append(DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)).AppendLine("\",");
-                sb.Append("  \"call_stack\": \"").Append(EscapeJson(CleanRichText(callStack))).AppendLine("\",");
-                sb.AppendLine("  \"breakpoints\": {");
+                var body = new StringBuilder();
+                body.Append("  \"call_stack\": \"").Append(EscapeJson(CleanRichText(callStack))).AppendLine("\",");
+                body.AppendLine("  \"breakpoints\": {");
 
                 var ws = ms.workspace;
                 if (ws != null && ws.codeWindows != null && fCodeWindowBreakpoints != null)
@@ -566,10 +632,20 @@ namespace JavaFarmer.Plugin.NativeUI
                             entries.Add("    \"" + EscapeJson(fname) + "\": [" + string.Join(", ", set.OrderBy(x => x)) + "]");
                         }
                     }
-                    sb.AppendLine(string.Join(",\n", entries));
+                    body.AppendLine(string.Join(",\n", entries));
                 }
 
-                sb.AppendLine("  }");
+                body.AppendLine("  }");
+
+                string payloadKey = body.ToString();
+                if (string.Equals(payloadKey, lastExportedDebugPayload, StringComparison.Ordinal))
+                    return;
+                lastExportedDebugPayload = payloadKey;
+
+                var sb = new StringBuilder();
+                sb.AppendLine("{");
+                sb.Append("  \"updated_utc\": \"").Append(DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)).AppendLine("\",");
+                sb.Append(payloadKey);
                 sb.AppendLine("}");
                 File.WriteAllText(Path.Combine(GetBridgeDir(), "debug_state.json"), sb.ToString(), new UTF8Encoding(false));
             }

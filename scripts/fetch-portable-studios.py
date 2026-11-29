@@ -4,10 +4,10 @@ Cross-platform (Linux / macOS / Windows) portable Windows studio bundler for Jav
 Downloads and unpacks ALL real desktop studios directly into <target>/studios/ so
 scripts/build-exe.sh packs EVERYTHING into ONE single offline Windows .exe:
   1. Portable Visual Studio Code (Windows x64)
-  2. ALL 13 official VS Code language extensions (.vsix unpacked + extensions.json)
+  2. ALL 14 official VS Code language extensions (.vsix unpacked + extensions.json)
   3. Portable RStudio Desktop (Windows x64 zip from Posit)
-  4. Portable R for Windows + full CRAN Windows binary tree for tidyverse, DBI, RSQLite, jsonlite
-  5. Portable Beekeeper Studio (Windows x64 portable .exe from GitHub releases)
+  4. Portable R for Windows + full CRAN Windows binary tree for tidyverse, DBI, RSQLite, jsonlite, languageserver
+  5. Portable Beekeeper Studio (Windows x64 portable .exe from GitHub releases, unpacked for instant boot)
 """
 
 import argparse
@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import urllib.error
@@ -472,6 +473,34 @@ def fetch_portable_r_and_tidyverse(studios: Path) -> None:
             print(f"warning: failed to download R package {pkg}: {exc}", file=sys.stderr)
 
 
+def is_pe_x86_64(path: Path) -> bool:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return False
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_offset + 6 > len(data) or data[pe_offset:pe_offset + 4] != b"PE\x00\x00":
+        return False
+    machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
+    return machine == 0x8664
+
+
+def select_beekeeper_x64_asset(assets: list[dict]) -> dict | None:
+    def is_x64_exe(asset: dict) -> bool:
+        name = str(asset.get("name") or "").lower()
+        if not name.endswith(".exe"):
+            return False
+        return not any(arch in name for arch in ("arm64", "aarch64", "ia32", "x86", "32bit"))
+
+    x64_exes = [a for a in assets if is_x64_exe(a)]
+    portable = next((a for a in x64_exes if "portable" in str(a.get("name") or "").lower()), None)
+    if portable is not None:
+        return portable
+    return x64_exes[0] if x64_exes else None
+
+
 def unpack_beekeeper_portable(exe_path: Path, bk_dir: Path) -> bool:
     seven_z = shutil.which("7z") or shutil.which("7zz")
     if not seven_z:
@@ -482,13 +511,19 @@ def unpack_beekeeper_portable(exe_path: Path, bk_dir: Path) -> bool:
     stage.mkdir(parents=True, exist_ok=True)
     try:
         subprocess.run([seven_z, "x", "-y", f"-o{stage}", str(exe_path)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        app_archive = stage / "$PLUGINSDIR" / "app-64.7z"
+        plugins_dir = stage / "$PLUGINSDIR"
+        app_archive = plugins_dir / "app-64.7z"
+        if not app_archive.exists() and plugins_dir.exists():
+            alt = [p for p in sorted(plugins_dir.glob("*.7z")) if "arm64" not in p.name.lower()]
+            if alt:
+                app_archive = alt[0]
         if not app_archive.exists():
             return False
         unpacked = stage / "app"
         unpacked.mkdir(parents=True, exist_ok=True)
         subprocess.run([seven_z, "x", "-y", f"-o{unpacked}", str(app_archive)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not (unpacked / "Beekeeper Studio.exe").exists():
+        unpacked_exe = unpacked / "Beekeeper Studio.exe"
+        if not unpacked_exe.exists() or not is_pe_x86_64(unpacked_exe):
             return False
         exe_path.unlink()
         for child in list(unpacked.iterdir()):
@@ -509,28 +544,29 @@ def unpack_beekeeper_portable(exe_path: Path, bk_dir: Path) -> bool:
 def fetch_beekeeper(studios: Path) -> None:
     bk_dir = studios / "beekeeper"
     bk_dir.mkdir(parents=True, exist_ok=True)
-    if (bk_dir / "Beekeeper Studio.exe").exists() and (bk_dir / "resources" / "app.asar").exists():
-        emit_progress(98, "Unpacked Beekeeper Studio already present")
+    bk_exe = bk_dir / "Beekeeper Studio.exe"
+    if bk_exe.exists() and (bk_dir / "resources" / "app.asar").exists() and is_pe_x86_64(bk_exe):
+        emit_progress(98, "Unpacked x64 Beekeeper Studio already present")
         return
-    existing_exes = list(bk_dir.glob("*.exe"))
+    all_exes = sorted(bk_dir.glob("*.exe"))
+    existing_exes = [p for p in all_exes if is_pe_x86_64(p)]
+    for bad_exe in all_exes:
+        if bad_exe not in existing_exes:
+            bad_exe.unlink()
     if existing_exes:
         if unpack_beekeeper_portable(existing_exes[0], bk_dir):
-            emit_progress(98, "Unpacked existing Beekeeper Studio portable executable for instant boot")
+            emit_progress(98, "Unpacked existing x64 Beekeeper Studio portable executable for instant boot")
             return
-        emit_progress(98, "Portable Beekeeper Studio already present")
+        emit_progress(98, "Portable x64 Beekeeper Studio already present")
         return
-    emit_progress(88, "Resolving latest Beekeeper Studio portable Windows release...")
+    emit_progress(88, "Resolving latest Beekeeper Studio portable Windows x64 release...")
     rel = json.loads(http_get_bytes(BEEKEEPER_LATEST_API_URL).decode("utf-8"))
-    assets = rel.get("assets", [])
-    chosen = next((a for a in assets if re.search(r"portable.*\.exe$", a["name"], re.I)), None)
+    chosen = select_beekeeper_x64_asset(rel.get("assets", []))
     if chosen is None:
-        chosen = next((a for a in assets if a["name"].lower().endswith(".exe")), None)
-    if chosen is None:
-        raise RuntimeError("Could not find portable Windows .exe in latest Beekeeper Studio release")
-    target = bk_dir / "Beekeeper Studio.exe"
-    download_file(chosen["browser_download_url"], target, "Downloading Beekeeper Studio", 89, 96)
+        raise RuntimeError("Could not find portable Windows x64 .exe in latest Beekeeper Studio release")
+    download_file(chosen["browser_download_url"], bk_exe, "Downloading Beekeeper Studio (x64)", 89, 96)
     emit_progress(97, "Unpacking Beekeeper Studio for instant launch...")
-    unpack_beekeeper_portable(target, bk_dir)
+    unpack_beekeeper_portable(bk_exe, bk_dir)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1,6 +1,6 @@
 // Workspace & Executable Sync for Real External VS Code, RStudio, and Beekeeper Studio
 // 1. Syncs the active game save folder (<persistentDataPath>/Saves/<activeSave>) with:
-//    - Real binary SQLite 3 database (farm.sqlite) containing all 12 live farm tables
+//    - Real binary SQLite 3 database (farm.sqlite) containing all 19 live farm tables
 //    - .vscode/extensions.json + .vscode/settings.json covering ALL 10 mod languages
 //    - <saveName>.Rproj + .Rprofile pre-connected to farm.sqlite for real RStudio
 //    - farm_queries.sql starter queries for real Beekeeper Studio
@@ -9,6 +9,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 using JavaFarmer.Plugin.Sql;
 using UnityEngine;
 
@@ -242,25 +243,69 @@ namespace JavaFarmer.Plugin.NativeUI
             return Directory.Exists(Path.Combine(lib, "languageserver"));
         }
 
+        private static int asyncSyncInFlight;
+
+        /// <summary>
+        /// Refreshes the live game snapshot on the calling thread, then writes farm.sqlite,
+        /// CSV/JSON exports, and workspace configs on a background ThreadPool thread so Unity
+        /// never stutters during periodic 5-second syncs.
+        /// </summary>
+        public static void SyncAllAsync(Action<bool, string> onComplete = null)
+        {
+            if (Interlocked.CompareExchange(ref asyncSyncInFlight, 1, 0) != 0)
+                return;
+
+            string saveDir = GetActiveSaveDirectory();
+            string saveName = GetActiveSaveName();
+            string sqlitePath = Path.Combine(saveDir, "farm.sqlite");
+
+            // Refresh live Unity MainSim state safely on the main thread before handing off disk I/O
+            try { FarmSqliteEngine.Instance.RefreshFromLiveGame(force: true); } catch { }
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                bool ok = false;
+                string msg = "";
+                try
+                {
+                    ok = SyncAllCore(saveDir, saveName, sqlitePath, allowRetrySleep: true, out msg);
+                }
+                catch (Exception ex)
+                {
+                    msg = "Sync failed: " + ex.Message;
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref asyncSyncInFlight, 0);
+                }
+                try { onComplete?.Invoke(ok, msg); } catch { }
+            });
+        }
+
         /// <summary>
         /// Exports live farm SQLite binary database (19 tables + custom SQL views) + CSV/JSON exports +
         /// VS Code config/tasks/stubs + RStudio tidyverse project + Beekeeper SQL scripts into the active save folder.
         /// </summary>
         public static bool SyncAll(out string statusMessage)
         {
+            string saveDir = GetActiveSaveDirectory();
+            string saveName = GetActiveSaveName();
+            string sqlitePath = Path.Combine(saveDir, "farm.sqlite");
+            return SyncAllCore(saveDir, saveName, sqlitePath, allowRetrySleep: false, out statusMessage);
+        }
+
+        private static bool SyncAllCore(string saveDir, string saveName, string sqlitePath, bool allowRetrySleep, out string statusMessage)
+        {
             try
             {
-                string saveDir = GetActiveSaveDirectory();
-                string sqlitePath = GetSqlitePath();
-
                 LoadCustomSqlViews(saveDir);
-                bool ok = SqliteBinaryExporter.Export(FarmSqliteEngine.Instance, sqlitePath, out string sqlErr);
+                bool ok = SqliteBinaryExporter.Export(FarmSqliteEngine.Instance, sqlitePath, out string sqlErr, allowRetrySleep);
                 SaveCustomSqlViews(saveDir);
                 SqliteBinaryExporter.ExportCsvAndJson(FarmSqliteEngine.Instance, Path.Combine(saveDir, "exports"));
 
                 EnsureVsCodeWorkspaceFiles(saveDir);
                 EnsureLanguageIntelliSenseStubs(saveDir);
-                EnsureRStudioWorkspaceFiles(saveDir, GetActiveSaveName());
+                EnsureRStudioWorkspaceFiles(saveDir, saveName);
                 EnsureBeekeeperWorkspaceFiles(saveDir);
 
                 statusMessage = ok
@@ -543,52 +588,73 @@ namespace JavaFarmer.Plugin.NativeUI
                 catch { }
             }
 
-            // .vscode/tasks.json: Run Active File on Drone, Stop Drone, Run SQL->R->Java Pipeline, Show Compiler Diagnostics
+            // .vscode/tasks.json: uses cmd.exe /c so tasks work natively on BOTH Windows AND SteamOS/Proton/Wine
+            // (Windows PowerShell is often unavailable under Proton/Wine). Auto-upgrades legacy powershell tasks.
             string tasksFile = Path.Combine(vscodeDir, "tasks.json");
-            if (!File.Exists(tasksFile))
+            bool needsTasksWrite = !File.Exists(tasksFile);
+            if (!needsTasksWrite)
             {
-                const string tasksJson =
+                try
+                {
+                    string existingTasks = File.ReadAllText(tasksFile);
+                    if (existingTasks.IndexOf("\"JavaFarmer: Run Active File on Drone\"", StringComparison.Ordinal) >= 0 &&
+                        existingTasks.IndexOf("\"command\": \"powershell\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        needsTasksWrite = true;
+                    }
+                }
+                catch { }
+            }
+            if (needsTasksWrite)
+            {
+                File.WriteAllText(tasksFile, BuildVsCodeTasksJson(), new UTF8Encoding(false));
+            }
+        }
+
+        public static string BuildVsCodeTasksJson()
+        {
+            return
 @"{
   ""version"": ""2.0.0"",
   ""tasks"": [
     {
       ""label"": ""JavaFarmer: Run Active File on Drone"",
-      ""type"": ""shell"",
-      ""command"": ""powershell"",
-      ""args"": [""-NoProfile"", ""-Command"", ""New-Item -ItemType Directory -Force '.javafarmer' | Out-Null; Set-Content '.javafarmer/command.json' ('{\""action\"":\""run\"",\""file\"":\""' + '${fileBasename}' + '\""}')""],
+      ""type"": ""process"",
+      ""command"": ""cmd.exe"",
+      ""args"": [""/c"", ""if not exist .javafarmer mkdir .javafarmer && echo {\""action\"":\""run\"",\""file\"":\""${fileBasename}\""} > .javafarmer\\command.json""],
       ""group"": { ""kind"": ""build"", ""isDefault"": true },
       ""presentation"": { ""reveal"": ""silent"" },
       ""problemMatcher"": []
     },
     {
       ""label"": ""JavaFarmer: Stop Farm Drone"",
-      ""type"": ""shell"",
-      ""command"": ""powershell"",
-      ""args"": [""-NoProfile"", ""-Command"", ""New-Item -ItemType Directory -Force '.javafarmer' | Out-Null; Set-Content '.javafarmer/command.json' '{\""action\"":\""stop\""}'""],
+      ""type"": ""process"",
+      ""command"": ""cmd.exe"",
+      ""args"": [""/c"", ""if not exist .javafarmer mkdir .javafarmer && echo {\""action\"":\""stop\""} > .javafarmer\\command.json""],
       ""presentation"": { ""reveal"": ""silent"" },
       ""problemMatcher"": []
     },
     {
       ""label"": ""JavaFarmer: Run SQL -> R -> Java Pipeline"",
-      ""type"": ""shell"",
-      ""command"": ""powershell"",
-      ""args"": [""-NoProfile"", ""-Command"", ""New-Item -ItemType Directory -Force '.javafarmer' | Out-Null; Set-Content '.javafarmer/command.json' '{\""action\"":\""pipeline\""}'""],
+      ""type"": ""process"",
+      ""command"": ""cmd.exe"",
+      ""args"": [""/c"", ""if not exist .javafarmer mkdir .javafarmer && echo {\""action\"":\""pipeline\""} > .javafarmer\\command.json""],
       ""presentation"": { ""reveal"": ""silent"" },
       ""problemMatcher"": []
     },
     {
       ""label"": ""JavaFarmer: Sync Live Farm Database"",
-      ""type"": ""shell"",
-      ""command"": ""powershell"",
-      ""args"": [""-NoProfile"", ""-Command"", ""New-Item -ItemType Directory -Force '.javafarmer' | Out-Null; Set-Content '.javafarmer/command.json' '{\""action\"":\""sync\""}'""],
+      ""type"": ""process"",
+      ""command"": ""cmd.exe"",
+      ""args"": [""/c"", ""if not exist .javafarmer mkdir .javafarmer && echo {\""action\"":\""sync\""} > .javafarmer\\command.json""],
       ""presentation"": { ""reveal"": ""silent"" },
       ""problemMatcher"": []
     },
     {
       ""label"": ""JavaFarmer: Check Mod Compiler Diagnostics"",
-      ""type"": ""shell"",
-      ""command"": ""powershell"",
-      ""args"": [""-NoProfile"", ""-Command"", ""if (Test-Path '.javafarmer/diagnostics.txt') { Get-Content '.javafarmer/diagnostics.txt' }""],
+      ""type"": ""process"",
+      ""command"": ""cmd.exe"",
+      ""args"": [""/c"", ""if exist .javafarmer\\diagnostics.txt type .javafarmer\\diagnostics.txt""],
       ""presentation"": { ""reveal"": ""silent"" },
       ""problemMatcher"": {
         ""owner"": ""javafarmer"",
@@ -606,8 +672,6 @@ namespace JavaFarmer.Plugin.NativeUI
   ]
 }
 ";
-                File.WriteAllText(tasksFile, tasksJson, new UTF8Encoding(false));
-            }
         }
 
         /// <summary>Generates VS Code IntelliSense stub files for all 10 mod languages inside .javafarmer/stubs/.</summary>

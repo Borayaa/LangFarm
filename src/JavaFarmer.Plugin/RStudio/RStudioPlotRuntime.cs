@@ -97,10 +97,11 @@ namespace JavaFarmer.Plugin.RStudio
                 {
                     new List<string> { "Grass", "Hay", "1", "10", "0.5" },
                     new List<string> { "Bush", "Wood", "2", "8", "2.0" },
-                    new List<string> { "Tree", "Wood", "5", "20", "4.0" },
-                    new List<string> { "Carrot", "Carrot", "1", "8", "3.0" },
-                    new List<string> { "Pumpkin", "Pumpkin", "2", "16", "5.5" },
+                    new List<string> { "Tree", "Wood", "5", "20", "5.0" },
+                    new List<string> { "Carrot", "Carrot", "1", "6", "3.0" },
+                    new List<string> { "Pumpkin", "Pumpkin", "2", "12", "6.0" },
                     new List<string> { "Sunflower", "Power", "5", "25", "4.0" },
+                    new List<string> { "Cactus", "Cactus", "3", "18", "5.0" },
                 }
             };
             SetDataFrame(cropsDf);
@@ -115,7 +116,7 @@ namespace JavaFarmer.Plugin.RStudio
                     new List<string> { "Carrot", "Wood", "2" },
                     new List<string> { "Pumpkin", "Carrot", "4" },
                     new List<string> { "Sunflower", "Carrot", "2" },
-                    new List<string> { "Sunflower", "Wood", "2" },
+                    new List<string> { "Cactus", "Pumpkin", "4" },
                 }
             };
             SetDataFrame(costsDf);

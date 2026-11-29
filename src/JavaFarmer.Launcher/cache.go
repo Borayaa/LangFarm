@@ -191,7 +191,7 @@ func PrepareWithProgress(base string, src *Source, logf func(string, ...any), on
 	}
 	removeOldVersions(base, id, logf)
 	if onProgress != nil {
-		onProgress(100, "Launching The Farmer Was Replaced...", "VS Code (+13 ext), RStudio + tidyverse & Beekeeper Studio are ready")
+		onProgress(100, "Launching The Farmer Was Replaced...", "VS Code (+14 ext), RStudio + tidyverse & Beekeeper Studio are ready")
 	}
 	st.Duration = time.Since(start)
 	return st, nil
@@ -201,7 +201,7 @@ func stageLabelForPath(p string) string {
 	k := payload.Key(p)
 	switch {
 	case strings.Contains(k, "/studios/vscode-extensions/"):
-		return "Extracting VS Code (+13 Language Extensions)"
+		return "Extracting VS Code (+14 Language Extensions)"
 	case strings.Contains(k, "/studios/vscode/"):
 		return "Extracting Visual Studio Code"
 	case strings.Contains(k, "/studios/rstudio/"):
@@ -358,8 +358,9 @@ func verifyDir(dir string, src *Source, st *Stats, logf func(string, ...any), on
 	return nil
 }
 
-// migrateConfig copies BepInEx/config/*.cfg from the newest older version into the new folder,
-// so settings such as Enabled=false survive an update.
+// migrateConfig copies BepInEx/config/*.cfg and persistent portable studio user data
+// (VS Code settings/themes, RStudio preferences, Beekeeper saved queries, and user R packages)
+// from the newest older version into the new folder so user work survives an update.
 func migrateConfig(base, id, into string, logf func(string, ...any)) {
 	ents, err := os.ReadDir(base)
 	if err != nil {
@@ -371,9 +372,15 @@ func migrateConfig(base, id, into string, logf func(string, ...any)) {
 		if !e.IsDir() || e.Name() == id || !versionDirRe.MatchString(e.Name()) {
 			continue
 		}
-		fi, err := os.Stat(filepath.Join(base, e.Name(), "BepInEx", "config"))
-		if err == nil && fi.IsDir() && fi.ModTime().After(bestTime) {
-			best, bestTime = e.Name(), fi.ModTime()
+		verDir := filepath.Join(base, e.Name())
+		candTime := time.Time{}
+		if fi, err := os.Stat(filepath.Join(verDir, "BepInEx", "config")); err == nil && fi.IsDir() {
+			candTime = fi.ModTime()
+		} else if fi, err := os.Stat(verDir); err == nil {
+			candTime = fi.ModTime()
+		}
+		if candTime.After(bestTime) {
+			best, bestTime = e.Name(), candTime
 		}
 	}
 	if best == "" {
@@ -394,6 +401,75 @@ func migrateConfig(base, id, into string, logf func(string, ...any)) {
 			logf("kept setting file %s from %s", c.Name(), best)
 		}
 	}
+
+	// Migrate persistent studio user data (skipping files already bundled in the new payload)
+	studioDataDirs := []string{
+		filepath.Join("BepInEx", "plugins", "JavaFarmer", "studios", "vscode-data"),
+		filepath.Join("BepInEx", "plugins", "JavaFarmer", "studios", "rstudio-data"),
+		filepath.Join("BepInEx", "plugins", "JavaFarmer", "studios", "beekeeper-data"),
+		filepath.Join("BepInEx", "plugins", "JavaFarmer", "studios", "r-library"),
+	}
+	for _, relDir := range studioDataDirs {
+		srcRoot := filepath.Join(base, best, relDir)
+		if fi, err := os.Stat(srcRoot); err != nil || !fi.IsDir() {
+			continue
+		}
+		dstRoot := filepath.Join(into, relDir)
+		copied := copyMissingFiles(srcRoot, dstRoot)
+		if copied > 0 {
+			logf("migrated %d user files in %s from %s", copied, filepath.ToSlash(relDir), best)
+		}
+	}
+}
+
+func copyMissingFiles(srcRoot, dstRoot string) int {
+	copied := 0
+	_ = filepath.WalkDir(srcRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(srcRoot, p)
+		if rerr != nil {
+			return nil
+		}
+		dst := filepath.Join(dstRoot, rel)
+		if _, serr := os.Lstat(dst); serr == nil {
+			return nil // never clobber freshly bundled payload files
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return nil
+		}
+		in, ierr := os.Open(p)
+		if ierr != nil {
+			return nil
+		}
+		defer in.Close()
+		out, oerr := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if oerr != nil {
+			return nil
+		}
+		_, cerr := io.Copy(out, in)
+		closeErr := out.Close()
+		if cerr != nil || closeErr != nil {
+			os.Remove(dst)
+			return nil
+		}
+		copied++
+		return nil
+	})
+	return copied
 }
 
 // removeOldVersions deletes other JavaFarmer version folders and stale temp folders in base.

@@ -11,7 +11,7 @@ import (
 )
 
 // Native Win32 progress splash dialog shown automatically when the single-exe JavaFarmer
-// launcher extracts or verifies the bundled game + VS Code (+13 ext) + RStudio + R + tidyverse + Beekeeper Studio.
+// launcher extracts or verifies the bundled game + VS Code (+14 ext) + RStudio + R + tidyverse + Beekeeper Studio.
 type progressUI struct {
 	mu      sync.Mutex
 	closed  bool
@@ -174,7 +174,7 @@ func startProgressUI(initialTitle string) *progressUI {
 		staticCls, _ := syscall.UTF16PtrFromString("STATIC")
 		progCls, _ := syscall.UTF16PtrFromString("msctls_progress32")
 		initPtr, _ := syscall.UTF16PtrFromString(initialTitle)
-		subPtr, _ := syscall.UTF16PtrFromString("Includes Game, BepInEx, VS Code (+13 ext), RStudio + tidyverse & Beekeeper Studio")
+		subPtr, _ := syscall.UTF16PtrFromString("Includes Game, BepInEx, VS Code (+14 ext), RStudio + tidyverse & Beekeeper Studio")
 
 		lblHwnd, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(staticCls)), uintptr(unsafe.Pointer(initPtr)),
 			wsChild|wsVisible, 22, 18, 470, 26, hwnd, 0, hInst, 0)

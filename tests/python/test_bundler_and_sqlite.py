@@ -20,6 +20,7 @@ import socketserver
 import sqlite3
 import stat
 import string
+import struct
 import sys
 import tempfile
 import threading
@@ -49,6 +50,15 @@ def make_zip_bytes(entries: dict[str, bytes], symlinks: dict[str, str] | None = 
             zi.external_attr = (stat.S_IFLNK | 0o777) << 16
             zf.writestr(zi, target)
     return buf.getvalue()
+
+
+def make_pe_bytes(machine: int = 0x8664) -> bytes:
+    buf = bytearray(0x80)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, 0x40)
+    buf[0x40:0x44] = b"PE\x00\x00"
+    struct.pack_into("<H", buf, 0x44, machine)
+    return bytes(buf)
 
 
 class MockStudioServer:
@@ -205,14 +215,24 @@ class MockStudioServer:
                     self._send(200, z, "application/zip")
                 elif self.path == "/beekeeper/latest":
                     if parent.beekeeper_fallback_exe:
-                        assets = [{"name": "Beekeeper-Setup.exe", "browser_download_url": f"{parent.base_url}/beekeeper.exe"}]
+                        assets = [
+                            {"name": "Beekeeper-Studio-6.3.3-arm64.exe", "browser_download_url": f"{parent.base_url}/beekeeper-arm64.exe"},
+                            {"name": "Beekeeper-Setup.exe", "browser_download_url": f"{parent.base_url}/beekeeper.exe"},
+                        ]
                     else:
-                        assets = [{"name": "Beekeeper-Studio-5.2.0-portable.exe", "browser_download_url": f"{parent.base_url}/beekeeper.exe"}]
+                        # Real GitHub Releases sorts assets alphabetically so arm64-portable.exe appears BEFORE x64 portable.exe!
+                        assets = [
+                            {"name": "Beekeeper-Studio-6.3.3.AppImage", "browser_download_url": f"{parent.base_url}/bk.AppImage"},
+                            {"name": "Beekeeper-Studio-6.3.3-arm64-portable.exe", "browser_download_url": f"{parent.base_url}/beekeeper-arm64.exe"},
+                            {"name": "Beekeeper-Studio-6.3.3-portable.exe", "browser_download_url": f"{parent.base_url}/beekeeper.exe"},
+                        ]
                     self._send(200, json.dumps({"assets": assets}).encode(), "application/json")
                 elif self.path == "/beekeeper/empty":
-                    self._send(200, json.dumps({"assets": [{"name": "app.AppImage"}]}).encode(), "application/json")
+                    self._send(200, json.dumps({"assets": [{"name": "app.AppImage"}, {"name": "Beekeeper-Studio-6.3.3-arm64-portable.exe"}]}).encode(), "application/json")
                 elif self.path == "/beekeeper.exe":
-                    self._send(200, b"MZ_FAKE_BEEKEEPER", "application/octet-stream")
+                    self._send(200, make_pe_bytes(0x8664), "application/octet-stream")
+                elif self.path == "/beekeeper-arm64.exe":
+                    self._send(200, make_pe_bytes(0xAA64), "application/octet-stream")
                 else:
                     self._send(404, b"not found", "text/plain")
 
@@ -264,6 +284,21 @@ class BundlerUnitAndE2ETests(unittest.TestCase):
         self.assertEqual(bundler.extract_extension_version("REditorSupport.r-2.8.4", "REditorSupport", "r"), "2.8.4")
         self.assertEqual(bundler.extract_extension_version("unrelated-folder", "ms-python", "python"), "latest")
 
+        # PE x86_64 detection & ARM64 rejection
+        x64_p = self.tmp / "x64.exe"
+        arm64_p = self.tmp / "arm64.exe"
+        short_p = self.tmp / "short.exe"
+        bad_pe_p = self.tmp / "badpe.exe"
+        x64_p.write_bytes(make_pe_bytes(0x8664))
+        arm64_p.write_bytes(make_pe_bytes(0xAA64))
+        short_p.write_bytes(b"short")
+        bad_pe_p.write_bytes(b"MZ" + b"\x00" * 126)
+        self.assertTrue(bundler.is_pe_x86_64(x64_p))
+        self.assertFalse(bundler.is_pe_x86_64(arm64_p))
+        self.assertFalse(bundler.is_pe_x86_64(short_p))
+        self.assertFalse(bundler.is_pe_x86_64(bad_pe_p))
+        self.assertFalse(bundler.is_pe_x86_64(self.tmp / "missing.exe"))
+
     def test_safe_extract_zip_blocks_zipslip_symlinks_and_absolute_paths(self):
         raw = make_zip_bytes(
             {
@@ -309,6 +344,7 @@ class BundlerUnitAndE2ETests(unittest.TestCase):
         for pkg in ("tidyverse", "dplyr", "ggplot2", "rlang", "DBI", "RSQLite", "jsonlite", "languageserver"):
             self.assertTrue((studios / "r-library" / pkg / "DESCRIPTION").exists(), f"Missing R pkg {pkg}")
         self.assertTrue((studios / "beekeeper" / "Beekeeper Studio.exe").exists())
+        self.assertTrue(bundler.is_pe_x86_64(studios / "beekeeper" / "Beekeeper Studio.exe"))
 
         # Second run should hit all "already present" fast paths + hyphenated extension version extraction!
         with self._patch_urls(), mock.patch.object(bundler.shutil, "which", return_value=None):
@@ -418,13 +454,17 @@ class BundlerUnitAndE2ETests(unittest.TestCase):
                 self.assertTrue(ok_wine)
                 self.assertTrue(mwine.called)
 
-        # fetch_beekeeper fallback .exe, 7z unpacking branches, already-unpacked fast path, and missing .exe error
+        # fetch_beekeeper auto-heals a stale ARM64 binary, then uses fallback x64 .exe
+        stale_bk_dir = studios / "beekeeper"
+        stale_bk_dir.mkdir(parents=True, exist_ok=True)
+        (stale_bk_dir / "Beekeeper Studio.exe").write_bytes(make_pe_bytes(0xAA64))
         self.mock_srv.beekeeper_fallback_exe = True
         with self._patch_urls(), mock.patch.object(bundler.shutil, "which", return_value=None):
             bundler.fetch_beekeeper(studios)
         self.assertTrue((studios / "beekeeper" / "Beekeeper Studio.exe").exists())
+        self.assertTrue(bundler.is_pe_x86_64(studios / "beekeeper" / "Beekeeper Studio.exe"))
 
-        # unpack_beekeeper_portable: stage exists, missing app-64.7z, missing exe, exception, and full success with existing file & dir overwrite
+        # unpack_beekeeper_portable: stage exists, missing app-64.7z, alt non-arm64 7z, missing exe, exception, and full success with existing file & dir overwrite
         bk_dir = studios / "beekeeper"
         bk_exe = bk_dir / "Beekeeper Studio.exe"
         (bk_dir / ".tmp-bk-unpack").mkdir(parents=True, exist_ok=True)
@@ -433,14 +473,14 @@ class BundlerUnitAndE2ETests(unittest.TestCase):
             with mock.patch.object(bundler.subprocess, "run"):
                 self.assertFalse(bundler.unpack_beekeeper_portable(bk_exe, bk_dir))
 
-            # Has app-64.7z but extracted archive missing Beekeeper Studio.exe
-            def fake_7z_no_exe(cmd, **kwargs):
+            # Has alternate non-arm64 .7z in $PLUGINSDIR but extracted archive missing Beekeeper Studio.exe
+            def fake_7z_alt_no_exe(cmd, **kwargs):
                 out_dir = Path(cmd[3][2:])
                 if cmd[4].endswith(".exe"):
                     (out_dir / "$PLUGINSDIR").mkdir(parents=True, exist_ok=True)
-                    (out_dir / "$PLUGINSDIR" / "app-64.7z").write_bytes(b"7z")
+                    (out_dir / "$PLUGINSDIR" / "app-x64.7z").write_bytes(b"7z")
 
-            with mock.patch.object(bundler.subprocess, "run", side_effect=fake_7z_no_exe):
+            with mock.patch.object(bundler.subprocess, "run", side_effect=fake_7z_alt_no_exe):
                 self.assertFalse(bundler.unpack_beekeeper_portable(bk_exe, bk_dir))
 
             # Subprocess error returns False
@@ -460,7 +500,7 @@ class BundlerUnitAndE2ETests(unittest.TestCase):
                     (out_dir / "resources").mkdir(parents=True, exist_ok=True)
                     (out_dir / "resources" / "app.asar").write_bytes(b"ASAR")
                     (out_dir / "stale.dll").write_bytes(b"new")
-                    (out_dir / "Beekeeper Studio.exe").write_bytes(b"MZ_UNPACKED_BK")
+                    (out_dir / "Beekeeper Studio.exe").write_bytes(make_pe_bytes(0x8664))
 
             with mock.patch.object(bundler.subprocess, "run", side_effect=fake_7z_ok):
                 bundler.fetch_beekeeper(studios)  # hits existing_exes -> unpack_beekeeper_portable == True

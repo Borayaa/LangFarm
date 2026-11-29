@@ -1,5 +1,5 @@
 // Pure-C# RFC-Compliant SQLite 3 Binary Database File Exporter for JavaFarmer.Plugin
-// Serializes all 12 live farm tables from FarmSqliteEngine into a genuine binary SQLite 3 file
+// Serializes all 19 live farm tables from FarmSqliteEngine into a genuine binary SQLite 3 file
 // (<saveDir>/farm.sqlite) with ZERO external native DLL dependencies.
 // Compatible with real Beekeeper Studio, real RStudio (DBI + RSQLite), VS Code SQLite extensions, and sqlite3.
 using System;
@@ -23,7 +23,7 @@ namespace JavaFarmer.Plugin.Sql
         /// Exports every table in <paramref name="engine"/> to a real SQLite 3 binary database file at <paramref name="outputPath"/>.
         /// Uses atomic temp-file replacement so Beekeeper Studio / RStudio never see a partial file.
         /// </summary>
-        public static bool Export(FarmSqliteEngine engine, string outputPath, out string error)
+        public static bool Export(FarmSqliteEngine engine, string outputPath, out string error, bool allowRetrySleep = true)
         {
             error = null;
             if (engine == null || string.IsNullOrWhiteSpace(outputPath))
@@ -40,19 +40,33 @@ namespace JavaFarmer.Plugin.Sql
 
                 byte[] dbBytes = BuildDatabaseBytes(engine);
 
-                string tmpPath = outputPath + ".tmp";
+                string tmpPath = outputPath + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
                 File.WriteAllBytes(tmpPath, dbBytes);
 
-                // Replace target atomically with brief retry if Beekeeper Studio / RStudio holds a brief read lock
+                // Replace target atomically (File.Replace) with brief retry on background threads
+                // if Beekeeper Studio / RStudio holds a transient read lock.
                 Exception lastEx = null;
-                for (int attempt = 0; attempt < 5; attempt++)
+                int maxAttempts = allowRetrySleep ? 5 : 2;
+                for (int attempt = 0; attempt < maxAttempts; attempt++)
                 {
                     try
                     {
                         if (File.Exists(outputPath))
-                            File.Copy(tmpPath, outputPath, overwrite: true);
+                        {
+                            try
+                            {
+                                File.Replace(tmpPath, outputPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                            }
+                            catch (PlatformNotSupportedException)
+                            {
+                                File.Delete(outputPath);
+                                File.Move(tmpPath, outputPath);
+                            }
+                        }
                         else
+                        {
                             File.Move(tmpPath, outputPath);
+                        }
 
                         try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
                         return true;
@@ -60,7 +74,8 @@ namespace JavaFarmer.Plugin.Sql
                     catch (IOException ex)
                     {
                         lastEx = ex;
-                        System.Threading.Thread.Sleep(40);
+                        if (allowRetrySleep && attempt + 1 < maxAttempts)
+                            System.Threading.Thread.Sleep(40);
                     }
                 }
 

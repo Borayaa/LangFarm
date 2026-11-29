@@ -1,6 +1,6 @@
 // Background Studio Installer Runner with Live Progress Reporting for JavaFarmer.Plugin
 // Only needed if the mod is loaded outside the all-in-one single-.exe bundle (which already
-// embeds portable VS Code + 13 extensions, RStudio + R + tidyverse, and Beekeeper Studio).
+// embeds portable VS Code + 14 extensions, RStudio + R + tidyverse, and Beekeeper Studio).
 // Runs setup-studios.ps1 headlessly (no blank console window) and parses @@PROGRESS|pct|step lines
 // so NativeStudioHost renders a real live 0%..100% native uGUI progress bar.
 using System;
@@ -90,7 +90,7 @@ namespace JavaFarmer.Plugin.NativeUI
                     completedOk = false;
                     hasCompletedEvent = false;
                     progress01 = 0.02f;
-                    statusStep = "Starting portable studio setup (VS Code + 13 ext, RStudio + tidyverse, Beekeeper)...";
+                    statusStep = "Starting portable studio setup (VS Code + 14 ext, RStudio + tidyverse, Beekeeper)...";
                     lastError = "";
                 }
 

@@ -2,7 +2,7 @@
 //
 //	[launcher PE image][zip archive][trailer]
 //
-// The zip holds the staged game folder (including bundled portable VS Code + 13 extensions,
+// The zip holds the staged game folder (including bundled portable VS Code + 14 extensions,
 // portable RStudio + R + tidyverse, and portable Beekeeper Studio under
 // BepInEx/plugins/JavaFarmer/studios/) plus a manifest (ManifestName) that lists every file
 // with its size and SHA-256. The trailer is the last TrailerSize bytes of the exe:
@@ -196,6 +196,7 @@ var keepDirs = []string{
 	"bepinex/config/",
 	"bepinex/cache/",
 	"bepinex/plugins/javafarmer/studios/vscode-data/",
+	"bepinex/plugins/javafarmer/studios/vscode-extensions/",
 	"bepinex/plugins/javafarmer/studios/rstudio-data/",
 	"bepinex/plugins/javafarmer/studios/beekeeper-data/",
 	"bepinex/plugins/javafarmer/studios/r-library/",

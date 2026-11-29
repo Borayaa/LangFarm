@@ -167,12 +167,24 @@ namespace JavaFarmer.Plugin
             return false;
         }
 
-        public static bool BlockNullResultPrefix(MethodBase __originalMethod, ref object __result)
+        public static bool BlockNullResultPrefix(object __instance, MethodBase __originalMethod, ref object __result)
         {
             if (!Enabled) return true;
             string name = __originalMethod != null ? __originalMethod.DeclaringType?.Name + "." + __originalMethod.Name : "WebRequest";
             LogOnce("null_" + name, "OfflineNetworkGuard blocked outbound request: " + name);
+            try
+            {
+                var abort = __instance?.GetType().GetMethod("Abort", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                abort?.Invoke(__instance, null);
+            }
+            catch { }
+
             __result = null;
+            var mi = __originalMethod as MethodInfo;
+            if (mi != null && mi.ReturnType != null && mi.ReturnType != typeof(void) && !mi.ReturnType.IsAbstract && !mi.ReturnType.IsInterface)
+            {
+                try { __result = Activator.CreateInstance(mi.ReturnType, nonPublic: true); } catch { }
+            }
             return false;
         }
 

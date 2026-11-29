@@ -72,7 +72,15 @@ func TestClassification(t *testing.T) {
 		}
 	}
 	remove := []string{"version.dll", "BepInEx/config/evil.dll", "BepInEx/plugins/x.txt", "BepInEx/patchers/p.dll.config", "TheFarmerWasReplaced_Data/Managed/x.mdb", "MonoBleedingEdge/etc/mono/config2"}
-	keep := []string{"BepInEx/LogOutput.log", "BepInEx/config/BepInEx.cfg", "BepInEx/cache/chainloader_typeloader.dat", "output_log.txt", "TheFarmerWasReplaced_Data/foo.txt"}
+	keep := []string{
+		"BepInEx/LogOutput.log",
+		"BepInEx/config/BepInEx.cfg",
+		"BepInEx/cache/chainloader_typeloader.dat",
+		"BepInEx/plugins/JavaFarmer/studios/vscode-extensions/.obsolete",
+		"BepInEx/plugins/JavaFarmer/studios/vscode-extensions/custom.ext-1.0.0/ext.dll",
+		"output_log.txt",
+		"TheFarmerWasReplaced_Data/foo.txt",
+	}
 	for _, p := range remove {
 		if !ShouldRemoveUnexpected(p) {
 			t.Errorf("ShouldRemoveUnexpected(%q) = false", p)

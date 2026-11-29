@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs all 13 official VS Code language extensions and tidyverse/DBI/RSQLite/jsonlite
+# Installs all 14 official VS Code language extensions and tidyverse/DBI/RSQLite/jsonlite/languageserver
 # into local or portable studios/ directories. With --from-source, also shallow-clones the
 # upstream VS Code, RStudio, and Beekeeper Studio repositories into vendor/.
 set -euo pipefail
@@ -28,6 +28,7 @@ EXTENSIONS=(
   vscjava.vscode-java-pack
   redhat.java
   REditorSupport.r
+  REditorSupport.r-syntax
   alexcvzz.vscode-sqlite
   mtxr.sqltools
   mtxr.sqltools-driver-sqlite
@@ -54,7 +55,7 @@ if [[ $SKIP_EXTENSIONS -eq 0 ]]; then
       code --install-extension "$ext" --force >/dev/null || true
     done
   else
-    echo "Note: 'code' CLI not found on PATH. On Windows run scripts/setup-studios.ps1 to download portable VS Code (+ all 13 extensions), RStudio, R + tidyverse, and Beekeeper Studio."
+    echo "Note: 'code' CLI not found on PATH. On Windows run scripts/setup-studios.ps1 to download portable VS Code (+ all 14 extensions), RStudio, R + tidyverse, and Beekeeper Studio."
   fi
 fi
 
@@ -62,9 +63,9 @@ if [[ $SKIP_TIDYVERSE -eq 0 ]]; then
   if command -v Rscript >/dev/null 2>&1; then
     RLIB="$STUDIOS_DIR/r-library"
     mkdir -p "$RLIB"
-    echo "==> Installing R packages (tidyverse, DBI, RSQLite, jsonlite) into $RLIB ..."
-    Rscript --vanilla -e "lib <- '$RLIB'; .libPaths(c(lib, .libPaths())); pkgs <- c('tidyverse', 'DBI', 'RSQLite', 'jsonlite'); need <- pkgs[!pkgs %in% rownames(installed.packages(lib.loc=lib))]; if (length(need) > 0) install.packages(need, lib=lib, repos='https://cloud.r-project.org', dependencies=TRUE); cat('tidyverse bundle ready\n')" || true
+    echo "==> Installing R packages (tidyverse, DBI, RSQLite, jsonlite, languageserver) into $RLIB ..."
+    Rscript --vanilla -e "lib <- '$RLIB'; .libPaths(c(lib, .libPaths())); pkgs <- c('tidyverse', 'DBI', 'RSQLite', 'jsonlite', 'languageserver'); need <- pkgs[!pkgs %in% rownames(installed.packages(lib.loc=lib))]; if (length(need) > 0) install.packages(need, lib=lib, repos='https://cloud.r-project.org', dependencies=TRUE); cat('tidyverse bundle ready\n')" || true
   else
-    echo "Note: 'Rscript' not found on PATH. On Windows scripts/setup-studios.ps1 installs portable R + tidyverse, DBI, RSQLite, and jsonlite automatically."
+    echo "Note: 'Rscript' not found on PATH. On Windows scripts/setup-studios.ps1 installs portable R + tidyverse, DBI, RSQLite, jsonlite, and languageserver automatically."
   fi
 fi

@@ -41,6 +41,11 @@ namespace JavaFarmer.Plugin.NativeUI
             public bool IsPrewarmed;
             public bool NeedsInitialFocus;
             public float PrewarmDoneTime;
+            public float NextRepaintNudgeTime;
+            public int RemainingRepaintNudges;
+            public bool ForceSoftwareGpu;
+            public bool SoftwareRetryAttempted;
+            public int LastExitCode;
             public StudioEmbedMode AppliedMode;
             public float LaunchTime;
             public string StatusText = "";
@@ -142,15 +147,40 @@ namespace JavaFarmer.Plugin.NativeUI
             catch { return false; }
         }
 
+        public static bool ShouldUseLayeredCloak(bool isWine)
+        {
+            // Under Wine/Proton (winex11/winewayland), WS_EX_LAYERED + LWA_ALPHA=0 corrupts
+            // Chromium/Electron D3D/ANGLE child swapchains and leaves the viewport blank until resized.
+            return !isWine;
+        }
+
+        private static bool IsProcessExited(Process proc, out int exitCode)
+        {
+            exitCode = 0;
+            if (proc == null) return false;
+            try
+            {
+                if (!proc.HasExited) return false;
+                exitCode = proc.ExitCode;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public bool IsLaunching(StudioScreenKind kind)
         {
             return sessions.TryGetValue(kind, out var s) && !IsValidWindow(s.Hwnd) &&
+                   !IsProcessExited(s.Process, out _) &&
                    Time.unscaledTime - s.LaunchTime < LaunchWaitTimeoutSeconds;
         }
 
         /// <summary>
         /// Queues all bundled/installed studios to warm up silently in the background right after
         /// game boot so switching to VS Code, RStudio, or Beekeeper Studio is 0ms instantaneous.
+        /// Staggered cleanly so 3 Electron apps do not stampede CPU and disk simultaneously.
         /// </summary>
         public void SchedulePrewarmAll()
         {
@@ -158,9 +188,9 @@ namespace JavaFarmer.Plugin.NativeUI
             prewarmScheduled = true;
             prewarmQueue.Clear();
             prewarmQueue.Enqueue(StudioScreenKind.VSCode);
-            prewarmQueue.Enqueue(StudioScreenKind.Beekeeper);
             prewarmQueue.Enqueue(StudioScreenKind.RStudio);
-            nextPrewarmDequeueTime = Time.unscaledTime + 0.6f;
+            prewarmQueue.Enqueue(StudioScreenKind.Beekeeper);
+            nextPrewarmDequeueTime = Time.unscaledTime + 1.2f;
         }
 
         public void EnsureGameWindow()
@@ -320,18 +350,38 @@ namespace JavaFarmer.Plugin.NativeUI
                     var effMode = EffectiveEmbedMode(kind, embedMode);
                     ApplyWindowMode(existing, effMode, lastTopBarPx);
                     SnapWindowToGameViewport(existing, lastTopBarPx, activateFocus: true);
+                    if (effMode != StudioEmbedMode.PopOut)
+                    {
+                        ScheduleRepaintNudges(existing);
+                        if (TryComputeCurrentViewportRect(lastTopBarPx, out RectInt revealRect))
+                            ForceChromiumRepaintNudge(existing.Hwnd, revealRect);
+                    }
                     existing.NeedsInitialFocus = false;
                     existing.StatusText = "";
                     message = "";
                     return true;
                 }
 
-                // Already booting in background prewarm — do NOT spawn a second copy!
-                if (Time.unscaledTime - existing.LaunchTime < LaunchWaitTimeoutSeconds)
+                // If the studio process already exited (crashed or manually closed), clear it and relaunch immediately
+                // instead of locking the user out for 90 seconds!
+                bool exited = IsProcessExited(existing.Process, out int exitCode);
+                bool isNsisWrapperExit = exited && exitCode == 0 &&
+                    kind == StudioScreenKind.Beekeeper && !IsUnpackedBeekeeperExecutable(existing.ExecutablePath);
+                if (exited && !isNsisWrapperExit)
                 {
+                    Log.Warn(StudioWorkspaceSync.StudioDisplayName(kind) + " exited (code " + exitCode + "); relaunching.");
+                    sessions.Remove(kind);
+                }
+                else if (Time.unscaledTime - existing.LaunchTime < LaunchWaitTimeoutSeconds)
+                {
+                    // Already booting in background prewarm — do NOT spawn a second copy!
                     existing.StatusText = "Opening " + StudioWorkspaceSync.StudioDisplayName(kind) + "...";
                     message = existing.StatusText;
                     return true;
+                }
+                else
+                {
+                    sessions.Remove(kind);
                 }
             }
 
@@ -342,7 +392,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 return false;
             }
 
-            return LaunchStudio(kind, exe, prewarm: false, out message);
+            return LaunchStudio(kind, exe, prewarm: false, forceSoftwareGpu: false, out message);
         }
 
         public void HideAll()
@@ -371,16 +421,16 @@ namespace JavaFarmer.Plugin.NativeUI
             lastTopBarPx = topBarHeightPx > 16f ? topBarHeightPx : 36f;
             EnsureGameWindow();
 
-            // 1. Dequeue next studio to pre-warm in the background
+            // 1. Dequeue next studio to pre-warm in the background (staggered 1.8s apart to avoid I/O & CPU stampede)
             if (prewarmQueue.Count > 0 && Time.unscaledTime >= nextPrewarmDequeueTime && IsValidWindow(gameHwnd))
             {
                 var nextKind = prewarmQueue.Dequeue();
-                nextPrewarmDequeueTime = Time.unscaledTime + 0.55f;
+                nextPrewarmDequeueTime = Time.unscaledTime + 1.8f;
                 if (!sessions.ContainsKey(nextKind))
                 {
                     string exe = StudioWorkspaceSync.FindExecutable(nextKind);
                     if (!string.IsNullOrEmpty(exe))
-                        LaunchStudio(nextKind, exe, prewarm: true, out _);
+                        LaunchStudio(nextKind, exe, prewarm: true, forceSoftwareGpu: false, out _);
                 }
             }
 
@@ -389,6 +439,7 @@ namespace JavaFarmer.Plugin.NativeUI
             bool hasViewport = TryComputeCurrentViewportRect(lastTopBarPx, out RectInt viewportRect);
 
             // 2. Service all sessions (prewarming + background + active)
+            List<StudioScreenKind> retrySoftwareKinds = null;
             foreach (var kv in sessions)
             {
                 var session = kv.Value;
@@ -409,18 +460,44 @@ namespace JavaFarmer.Plugin.NativeUI
                         {
                             session.IsPrewarming = false;
                             session.PrewarmCloaked = false;
-                            ApplyWindowMode(session, EffectiveEmbedMode(session.Kind, embedMode), lastTopBarPx);
-                            if (hasViewport)
+                            var effMode = EffectiveEmbedMode(session.Kind, embedMode);
+                            ApplyWindowMode(session, effMode, lastTopBarPx);
+                            if (effMode != StudioEmbedMode.PopOut && hasViewport)
+                            {
                                 SnapWindowToRect(session, viewportRect, activateFocus: true);
+                                ScheduleRepaintNudges(session);
+                                ForceChromiumRepaintNudge(session.Hwnd, viewportRect);
+                            }
                             session.NeedsInitialFocus = false;
                             session.StatusText = "";
                             Log.Info("Embedded real " + StudioWorkspaceSync.StudioDisplayName(session.Kind) + " HWND=0x" + found.ToString("X"));
                         }
                         else
                         {
-                            // Background pre-warm capture: immediately cloak at alpha=0 & return focus to game
+                            // Background pre-warm capture: cloak/park cleanly & return focus to game
                             BeginPrewarmCloak(session, hasViewport ? viewportRect : new RectInt(0, 36, 1280, 720));
                             Log.Info("Pre-warmed real " + StudioWorkspaceSync.StudioDisplayName(session.Kind) + " silently HWND=0x" + found.ToString("X"));
+                        }
+                    }
+                    else if (IsProcessExited(session.Process, out int exitCode))
+                    {
+                        bool isNsisWrapperExit = exitCode == 0 &&
+                            session.Kind == StudioScreenKind.Beekeeper &&
+                            !IsUnpackedBeekeeperExecutable(session.ExecutablePath);
+                        if (!isNsisWrapperExit)
+                        {
+                            session.LastExitCode = exitCode;
+                            if (!session.SoftwareRetryAttempted && isActive && !string.IsNullOrEmpty(session.ExecutablePath))
+                            {
+                                session.SoftwareRetryAttempted = true;
+                                Log.Warn(StudioWorkspaceSync.StudioDisplayName(session.Kind) + " exited early (code " + exitCode + "); retrying with software rendering (--disable-gpu).");
+                                if (retrySoftwareKinds == null) retrySoftwareKinds = new List<StudioScreenKind>();
+                                retrySoftwareKinds.Add(session.Kind);
+                            }
+                            else
+                            {
+                                session.StatusText = StudioWorkspaceSync.StudioDisplayName(session.Kind) + " exited (code " + exitCode + ") — click tab to retry";
+                            }
                         }
                     }
                     continue;
@@ -441,7 +518,7 @@ namespace JavaFarmer.Plugin.NativeUI
                         }
                         else if (hasViewport)
                         {
-                            // Keep cloaked window parked invisibly behind everything while GPU finishes painting
+                            // Keep cloaked window parked invisibly behind everything while renderer warms up
                             EnsureCloakedGeometry(session, viewportRect);
                         }
                     }
@@ -454,7 +531,10 @@ namespace JavaFarmer.Plugin.NativeUI
 
                 // Active studio maintenance: guarantee 100% seamless game-screen replacement
                 if (session.PrewarmCloaked)
+                {
                     RemovePrewarmCloak(session);
+                    ScheduleRepaintNudges(session);
+                }
 
                 if (session.AppliedMode == StudioEmbedMode.PopOut)
                     continue;
@@ -488,7 +568,29 @@ namespace JavaFarmer.Plugin.NativeUI
 
                     ApplyBorderlessDockedStyles(session);
                     SnapWindowToRect(session, viewportRect, activateFocus: session.NeedsInitialFocus);
+                    ForceChromiumRepaintNudge(session.Hwnd, viewportRect);
                     session.NeedsInitialFocus = false;
+                }
+                else if (session.RemainingRepaintNudges > 0 && Time.unscaledTime >= session.NextRepaintNudgeTime)
+                {
+                    // Automatic 1px WM_SIZE resize-nudge so Electron/Chromium (VS Code, RStudio, Beekeeper)
+                    // immediately paints under Wine/Proton without requiring manual user window resizing!
+                    ForceChromiumRepaintNudge(session.Hwnd, viewportRect);
+                    session.RemainingRepaintNudges--;
+                    session.NextRepaintNudgeTime = Time.unscaledTime + (session.RemainingRepaintNudges >= 2 ? 0.45f : 0.85f);
+                }
+            }
+
+            if (retrySoftwareKinds != null)
+            {
+                foreach (var k in retrySoftwareKinds)
+                {
+                    if (sessions.TryGetValue(k, out var dead) && !string.IsNullOrEmpty(dead.ExecutablePath))
+                    {
+                        LaunchStudio(k, dead.ExecutablePath, prewarm: false, forceSoftwareGpu: true, out _);
+                        if (sessions.TryGetValue(k, out var relaunched))
+                            relaunched.SoftwareRetryAttempted = true;
+                    }
                 }
             }
         }
@@ -525,12 +627,12 @@ namespace JavaFarmer.Plugin.NativeUI
             return false;
         }
 
-        private bool LaunchStudio(StudioScreenKind kind, string exePath, bool prewarm, out string message)
+        private bool LaunchStudio(StudioScreenKind kind, string exePath, bool prewarm, bool forceSoftwareGpu, out string message)
         {
             try
             {
                 string saveDir = StudioWorkspaceSync.GetActiveSaveDirectory();
-                string args = BuildLaunchArguments(kind, exePath, saveDir);
+                string args = BuildLaunchArguments(kind, exePath, saveDir, IsRunningUnderWine(), IsUnpackedBeekeeperExecutable(exePath), forceSoftwareGpu);
 
                 var session = new StudioSession
                 {
@@ -540,6 +642,7 @@ namespace JavaFarmer.Plugin.NativeUI
                     SaveFolderName = Path.GetFileName(saveDir.TrimEnd('\\', '/')) ?? "",
                     LaunchTime = Time.unscaledTime,
                     IsPrewarming = prewarm,
+                    ForceSoftwareGpu = forceSoftwareGpu,
                     NeedsInitialFocus = !prewarm,
                     StatusText = prewarm ? "" : ("Opening " + StudioWorkspaceSync.StudioDisplayName(kind) + "...")
                 };
@@ -616,11 +719,6 @@ namespace JavaFarmer.Plugin.NativeUI
             }
         }
 
-        private static string BuildLaunchArguments(StudioScreenKind kind, string exePath, string saveDir)
-        {
-            return BuildLaunchArguments(kind, exePath, saveDir, IsRunningUnderWine(), IsUnpackedBeekeeperExecutable(exePath));
-        }
-
         public static string BuildLaunchArguments(
             StudioScreenKind kind,
             string exePath,
@@ -628,7 +726,19 @@ namespace JavaFarmer.Plugin.NativeUI
             bool isWine,
             bool isUnpackedBeekeeper)
         {
+            return BuildLaunchArguments(kind, exePath, saveDir, isWine, isUnpackedBeekeeper, forceSoftwareGpu: false);
+        }
+
+        public static string BuildLaunchArguments(
+            StudioScreenKind kind,
+            string exePath,
+            string saveDir,
+            bool isWine,
+            bool isUnpackedBeekeeper,
+            bool forceSoftwareGpu)
+        {
             string wineSandboxFlags = isWine ? "--no-sandbox --disable-gpu-sandbox " : "";
+            string softwareGpuFlags = forceSoftwareGpu ? "--disable-gpu --disable-gpu-compositing " : "";
             switch (kind)
             {
                 case StudioScreenKind.VSCode:
@@ -636,25 +746,30 @@ namespace JavaFarmer.Plugin.NativeUI
                     string userData = StudioWorkspaceSync.GetVsCodeUserDataDir();
                     string extDir = StudioWorkspaceSync.GetVsCodeExtensionsDir();
                     return string.Format(
-                        "{0}--new-window --disable-workspace-trust --user-data-dir \"{1}\" --extensions-dir \"{2}\" \"{3}\"",
-                        wineSandboxFlags, userData, extDir, saveDir);
+                        "{0}{1}--new-window --disable-workspace-trust --user-data-dir \"{2}\" --extensions-dir \"{3}\" \"{4}\"",
+                        wineSandboxFlags, softwareGpuFlags, userData, extDir, saveDir);
                 }
                 case StudioScreenKind.RStudio:
                 {
                     string rproj = StudioWorkspaceSync.GetRProjPath();
                     string target = File.Exists(rproj) ? "\"" + rproj + "\"" : "\"" + saveDir + "\"";
-                    return wineSandboxFlags + target;
+                    return wineSandboxFlags + softwareGpuFlags + target;
                 }
                 case StudioScreenKind.Beekeeper:
                 {
+                    // Beekeeper Studio 5.x/6.x (Electron 32+) frequently stalls its GPU process under Wine/Proton
+                    // before showing BrowserWindow unless --disable-gpu --disable-gpu-compositing is set.
+                    string bkFlags = (isWine || forceSoftwareGpu)
+                        ? "--no-sandbox --disable-gpu-sandbox --disable-gpu --disable-gpu-compositing "
+                        : "";
                     string sqlite = StudioWorkspaceSync.GetSqlitePath();
                     if (isUnpackedBeekeeper)
                     {
                         string bkData = StudioWorkspaceSync.GetBeekeeperDataDir();
-                        return string.Format("{0}--user-data-dir=\"{1}\" \"{2}\"", wineSandboxFlags, bkData, sqlite);
+                        return string.Format("{0}--user-data-dir=\"{1}\" \"{2}\"", bkFlags, bkData, sqlite);
                     }
                     // Single-file NSIS portable wrapper: avoid invalid --user-data-dir flags that can stall NSIS extraction
-                    return string.Format("{0}\"{1}\"", wineSandboxFlags, sqlite);
+                    return string.Format("{0}\"{1}\"", bkFlags, sqlite);
                 }
                 default:
                     return "";
@@ -798,7 +913,39 @@ namespace JavaFarmer.Plugin.NativeUI
             return Math.Max(1, score);
         }
 
-        // ------------------------------------------------------------------ Pre-Warm Cloaking
+        // ------------------------------------------------------------------ Pre-Warm Cloaking & Chromium Repaint Nudges
+
+        private static void ScheduleRepaintNudges(StudioSession s)
+        {
+            if (s == null) return;
+            s.RemainingRepaintNudges = 3;
+            s.NextRepaintNudgeTime = Time.unscaledTime + 0.18f;
+        }
+
+        /// <summary>
+        /// Forces Electron/Chromium/Qt to receive a genuine WM_SIZE dimension transition (W-1 -> W)
+        /// and redraw every child Chrome_RenderWidgetHostHWND surface. Fixes blank grey viewports
+        /// under Wine/Proton when stripping window chrome or un-hiding pre-warmed studios.
+        /// </summary>
+        private static void ForceChromiumRepaintNudge(IntPtr hwnd, RectInt desired)
+        {
+            if (!IsValidWindow(hwnd)) return;
+            int nudgeW = Math.Max(200, desired.width - 1);
+            uint nudgeFlags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW;
+            SetWindowPos(hwnd, IntPtr.Zero, desired.x, desired.y, nudgeW, desired.height, nudgeFlags);
+            SetWindowPos(hwnd, IntPtr.Zero, desired.x, desired.y, desired.width, desired.height, nudgeFlags);
+            RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
+            try
+            {
+                EnumChildWindows(hwnd, (child, _) =>
+                {
+                    if (IsWindow(child))
+                        RedrawWindow(child, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+        }
 
         private void BeginPrewarmCloak(StudioSession s, RectInt rect)
         {
@@ -807,15 +954,18 @@ namespace JavaFarmer.Plugin.NativeUI
             if (IsZoomed(s.Hwnd) || IsIconic(s.Hwnd))
                 ShowWindow(s.Hwnd, SW_RESTORE);
 
+            bool useLayered = ShouldUseLayeredCloak(IsRunningUnderWine());
             long style = StripFrameStyle(s.OriginalStyle.ToInt64(), StudioEmbedMode.DockedOverlay);
-            long ex = StripFrameExStyle(s.OriginalExStyle.ToInt64(), StudioEmbedMode.DockedOverlay)
-                      | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            long ex = StripFrameExStyle(s.OriginalExStyle.ToInt64(), StudioEmbedMode.DockedOverlay);
+            if (useLayered)
+                ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
 
             SetParent(s.Hwnd, IntPtr.Zero);
             SetWindowLongPtrCompat(s.Hwnd, GWLP_HWNDPARENT, IntPtr.Zero);
             SetWindowLongPtrCompat(s.Hwnd, GWL_STYLE, new IntPtr(style));
             SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, new IntPtr(ex));
-            SetLayeredWindowAttributes(s.Hwnd, 0, 0, LWA_ALPHA);
+            if (useLayered)
+                SetLayeredWindowAttributes(s.Hwnd, 0, 0, LWA_ALPHA);
             SetSquareWindowCorners(s.Hwnd, true);
 
             SetWindowPos(s.Hwnd, HWND_BOTTOM, rect.x, rect.y, rect.width, rect.height,
@@ -825,7 +975,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 SetForegroundWindow(gameHwnd);
 
             s.PrewarmCloaked = true;
-            s.PrewarmDoneTime = Time.unscaledTime + 2.4f;
+            s.PrewarmDoneTime = Time.unscaledTime + (useLayered ? 2.4f : 1.2f);
             s.AppliedMode = StudioEmbedMode.DockedOverlay;
             s.Embedded = true;
         }
@@ -833,13 +983,17 @@ namespace JavaFarmer.Plugin.NativeUI
         private void EnsureCloakedGeometry(StudioSession s, RectInt rect)
         {
             if (!IsValidWindow(s.Hwnd)) return;
-            long curEx = GetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE).ToInt64();
-            if ((curEx & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)) != (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW))
+            bool useLayered = ShouldUseLayeredCloak(IsRunningUnderWine());
+            if (useLayered)
             {
-                long ex = StripFrameExStyle(s.OriginalExStyle.ToInt64(), StudioEmbedMode.DockedOverlay)
-                          | WS_EX_LAYERED | WS_EX_TRANSPARENT;
-                SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, new IntPtr(ex));
-                SetLayeredWindowAttributes(s.Hwnd, 0, 0, LWA_ALPHA);
+                long curEx = GetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE).ToInt64();
+                if ((curEx & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)) != (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW))
+                {
+                    long ex = StripFrameExStyle(s.OriginalExStyle.ToInt64(), StudioEmbedMode.DockedOverlay)
+                              | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+                    SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, new IntPtr(ex));
+                    SetLayeredWindowAttributes(s.Hwnd, 0, 0, LWA_ALPHA);
+                }
             }
             if (IsZoomed(s.Hwnd))
                 ShowWindow(s.Hwnd, SW_RESTORE);
@@ -869,10 +1023,11 @@ namespace JavaFarmer.Plugin.NativeUI
         {
             s.PrewarmCloaked = false;
             if (!IsValidWindow(s.Hwnd)) return;
-            SetLayeredWindowAttributes(s.Hwnd, 0, 255, LWA_ALPHA);
+            if (ShouldUseLayeredCloak(IsRunningUnderWine()))
+                SetLayeredWindowAttributes(s.Hwnd, 0, 255, LWA_ALPHA);
             long ex = StripFrameExStyle(s.OriginalExStyle.ToInt64(), StudioEmbedMode.DockedOverlay);
             SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, new IntPtr(ex));
-            RedrawWindow(s.Hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
+            RedrawWindow(s.Hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
         }
 
         // ------------------------------------------------------------------ Style & Geometry Math (Pure + Testable)
@@ -1207,10 +1362,12 @@ namespace JavaFarmer.Plugin.NativeUI
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr")] private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
         private const uint RDW_INVALIDATE = 0x0001;
+        private const uint RDW_ERASE = 0x0004;
         private const uint RDW_ALLCHILDREN = 0x0080;
         private const uint RDW_UPDATENOW = 0x0100;
         private const uint RDW_FRAME = 0x0400;
 
+        [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);

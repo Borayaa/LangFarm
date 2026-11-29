@@ -155,15 +155,17 @@ namespace JavaFarmer.Plugin.NativeUI
             }
 
             // Kick off OS-level RAM pre-loading of core studio binaries on frame 1 so cold disk I/O finishes
-            // before VS Code, RStudio, and Beekeeper Studio launch silently in memory at t = 0.8s.
+            // before VS Code, RStudio, and Beekeeper Studio launch silently in memory.
             if (!StudioMemoryPreloader.IsRunning && StudioMemoryPreloader.LastReport == null)
                 StudioMemoryPreloader.StartAsync(StudioWorkspaceSync.PluginDir, StudioWorkspaceSync.GetActiveSaveDirectory());
 
-            // Silently pre-warm VS Code, RStudio, and Beekeeper Studio on startup so clicks are 0ms instant
-            if (!initialPrewarmTriggered && Time.unscaledTime >= 0.8f)
+            // Silently pre-warm VS Code, RStudio, and Beekeeper Studio once RAM preloading completes (or after 2.5s)
+            // so disk I/O and 3 Electron cold boots do not stampede simultaneously on startup.
+            bool preloadSettled = !StudioMemoryPreloader.IsRunning || Time.unscaledTime >= 2.5f;
+            if (!initialPrewarmTriggered && Time.unscaledTime >= 0.9f && preloadSettled)
             {
                 initialPrewarmTriggered = true;
-                SyncWorkspaceNow();
+                SyncWorkspaceAsync();
                 embedder.SchedulePrewarmAll();
             }
 
@@ -205,7 +207,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 if (interval > 0f && Time.unscaledTime >= nextLiveSyncTime)
                 {
                     nextLiveSyncTime = Time.unscaledTime + interval;
-                    SyncWorkspaceNow();
+                    SyncWorkspaceAsync();
                 }
             }
         }
@@ -213,6 +215,12 @@ namespace JavaFarmer.Plugin.NativeUI
         private void SyncWorkspaceNow()
         {
             StudioWorkspaceSync.SyncAll(out _);
+            lastSyncTime = Time.unscaledTime;
+        }
+
+        private void SyncWorkspaceAsync()
+        {
+            StudioWorkspaceSync.SyncAllAsync();
             lastSyncTime = Time.unscaledTime;
         }
 
@@ -537,7 +545,12 @@ namespace JavaFarmer.Plugin.NativeUI
             else if (attached)
                 topStatusLabel.text = "JavaFarmer v" + JavaFarmerPlugin.Version;
             else if (!string.IsNullOrEmpty(exe))
-                topStatusLabel.text = "Opening " + StudioWorkspaceSync.StudioDisplayName(kind) + "...";
+            {
+                string embStatus = embedder.GetStatus(kind);
+                topStatusLabel.text = !string.IsNullOrEmpty(embStatus)
+                    ? embStatus
+                    : ("Opening " + StudioWorkspaceSync.StudioDisplayName(kind) + "...");
+            }
             else
                 topStatusLabel.text = StudioWorkspaceSync.StudioDisplayName(kind) + " missing — click Install Studios";
         }
@@ -619,7 +632,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 float interval = StudioWorkspaceSync.AutoSyncSeconds;
                 nextLiveSyncTime = Time.unscaledTime + (interval > 0f ? interval : 5f);
                 if (Time.unscaledTime - lastSyncTime > 3f)
-                    SyncWorkspaceNow();
+                    SyncWorkspaceAsync();
                 StudioWorkspaceSync.SavePerSaveStudioState(StudioWorkspaceSync.GetActiveSaveDirectory(), screen, embedder.EmbedMode);
             }
         }

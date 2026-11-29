@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Installs portable real Visual Studio Code (+ ALL 13 official language extensions),
-    portable RStudio Desktop, portable R + tidyverse (plus DBI, RSQLite, jsonlite),
-    and portable Beekeeper Studio into JavaFarmer's studios/ folder so everything works
+    Installs portable real Visual Studio Code (+ ALL 14 official language extensions),
+    portable RStudio Desktop, portable R + tidyverse (plus DBI, RSQLite, jsonlite, languageserver),
+    and portable Beekeeper Studio (Windows x64) into JavaFarmer's studios/ folder so everything works
     100% offline inside The Farmer Was Replaced (and packs into ONE single .exe).
     Emits structured @@PROGRESS|<percent>|<message> lines for live progress bars.
 #>
@@ -85,7 +85,7 @@ if (-not (Test-Path $CodeExe)) {
     Emit-Progress 16 "[1/5] Portable Visual Studio Code already installed."
 }
 
-# 2. Install ALL 13 official VS Code language extensions
+# 2. Install ALL 14 official VS Code language extensions
 if (-not $SkipExtensions -and (Test-Path $CodeCli)) {
     $extCount = $VsCodeExtensions.Count
     for ($i = 0; $i -lt $extCount; $i++) {
@@ -96,24 +96,86 @@ if (-not $SkipExtensions -and (Test-Path $CodeCli)) {
     }
 }
 
-# 3. Portable Beekeeper Studio
-$ExistingBk = Get-ChildItem -Path $BeekeeperDir -Filter "*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $ExistingBk) {
-    Emit-Progress 46 "[3/5] Downloading portable Beekeeper Studio..."
-    $headers = @{ "User-Agent" = "JavaFarmer-Studio-Setup" }
-    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/beekeeper-studio/beekeeper-studio/releases/latest" -Headers $headers
-    $asset = $rel.assets | Where-Object { $_.name -match "portable.*\.exe$" } | Select-Object -First 1
-    if (-not $asset) {
-        $asset = $rel.assets | Where-Object { $_.name -match "\.exe$" } | Select-Object -First 1
+function Test-PeX64 {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return $false }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { return $false }
+        $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+        if ($peOff -lt 0 -or ($peOff + 6) -gt $bytes.Length) { return $false }
+        if ($bytes[$peOff] -ne 0x50 -or $bytes[$peOff + 1] -ne 0x45 -or $bytes[$peOff + 2] -ne 0 -or $bytes[$peOff + 3] -ne 0) { return $false }
+        $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+        return ($machine -eq 0x8664)
+    } catch {
+        return $false
     }
-    if (-not $asset) {
-        throw "Could not locate portable Windows .exe asset in latest Beekeeper Studio release."
+}
+
+function Unpack-BeekeeperPortable {
+    param([string]$ExePath, [string]$OutDir)
+    $sevenZ = (Get-Command 7z.exe -ErrorAction SilentlyContinue)?.Source
+    if (-not $sevenZ) {
+        $sevenZ = @("C:\Program Files\7-Zip\7z.exe", "C:\Program Files (x86)\7-Zip\7z.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
     }
-    $bkTarget = Join-Path $BeekeeperDir "Beekeeper Studio.exe"
-    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $bkTarget
-    Emit-Progress 56 "[3/5] Portable Beekeeper Studio ready."
+    if (-not $sevenZ) { return $false }
+    $stage = Join-Path $OutDir ".tmp-bk-unpack"
+    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    try {
+        & $sevenZ x -y "-o$stage" "$ExePath" | Out-Null
+        $app7z = Join-Path $stage '$PLUGINSDIR\app-64.7z'
+        if (-not (Test-Path $app7z)) { return $false }
+        $appDir = Join-Path $stage "app"
+        New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+        & $sevenZ x -y "-o$appDir" "$app7z" | Out-Null
+        $unpackedExe = Join-Path $appDir "Beekeeper Studio.exe"
+        if (-not (Test-PeX64 -Path $unpackedExe)) { return $false }
+        Remove-Item -Force $ExePath -ErrorAction SilentlyContinue
+        Get-ChildItem -Path $appDir | Move-Item -Destination $OutDir -Force
+        return $true
+    } catch {
+        return $false
+    } finally {
+        Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+    }
+}
+
+# 3. Portable Beekeeper Studio (Windows x64 — explicitly excluding arm64/ia32 builds!)
+$BkTarget = Join-Path $BeekeeperDir "Beekeeper Studio.exe"
+$BkUnpacked = (Test-PeX64 -Path $BkTarget) -and (Test-Path (Join-Path $BeekeeperDir "resources\app.asar"))
+if (-not $BkUnpacked) {
+    Get-ChildItem -Path $BeekeeperDir -Filter "*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+        if (-not (Test-PeX64 -Path $_.FullName)) {
+            Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
+        }
+    }
+    $ExistingBk = Get-ChildItem -Path $BeekeeperDir -Filter "*.exe" -ErrorAction SilentlyContinue | Where-Object { Test-PeX64 -Path $_.FullName } | Select-Object -First 1
+    if (-not $ExistingBk) {
+        Emit-Progress 46 "[3/5] Downloading portable Beekeeper Studio (Windows x64)..."
+        $headers = @{ "User-Agent" = "JavaFarmer-Studio-Setup" }
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/beekeeper-studio/beekeeper-studio/releases/latest" -Headers $headers
+        $x64Assets = $rel.assets | Where-Object { $_.name -match "\.exe$" -and $_.name -notmatch "(?i)arm64|aarch64|ia32|x86|32bit" }
+        $asset = $x64Assets | Where-Object { $_.name -match "(?i)portable" } | Select-Object -First 1
+        if (-not $asset) {
+            $asset = $x64Assets | Select-Object -First 1
+        }
+        if (-not $asset) {
+            throw "Could not locate portable Windows x64 .exe asset in latest Beekeeper Studio release."
+        }
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $BkTarget
+        if (-not (Test-PeX64 -Path $BkTarget)) {
+            Remove-Item -Force $BkTarget -ErrorAction SilentlyContinue
+            throw "Downloaded Beekeeper Studio asset ($($asset.name)) is not a Windows x64 PE executable."
+        }
+        Unpack-BeekeeperPortable -ExePath $BkTarget -OutDir $BeekeeperDir | Out-Null
+        Emit-Progress 56 "[3/5] Portable Beekeeper Studio (x64) ready."
+    } else {
+        Unpack-BeekeeperPortable -ExePath $ExistingBk.FullName -OutDir $BeekeeperDir | Out-Null
+        Emit-Progress 56 "[3/5] Portable Beekeeper Studio (x64) already installed."
+    }
 } else {
-    Emit-Progress 56 "[3/5] Portable Beekeeper Studio already installed."
+    Emit-Progress 56 "[3/5] Unpacked Beekeeper Studio (x64) already installed."
 }
 
 # 4. Portable R for Windows + tidyverse/DBI/RSQLite/jsonlite
@@ -195,4 +257,4 @@ if (-not (Test-Path $RStudioExe) -and -not (Test-Path (Join-Path $RStudioDir "bi
     }
 }
 
-Emit-Progress 100 "All portable studios ready (VS Code + 13 ext, RStudio + R + tidyverse, Beekeeper Studio)!"
+Emit-Progress 100 "All portable studios ready (VS Code + 14 ext, RStudio + R + tidyverse, Beekeeper Studio x64)!"

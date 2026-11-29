@@ -219,7 +219,7 @@ namespace JavaFarmer.Plugin
                 "Automatically formats .java, .R, and .sql code files cleanly whenever the game saves. Applies immediately.",
                 "auto-indent .java, .R, and .sql scripts on save", ToggleAutoFormatOnSave);
             studioEmbedButton = AddRow(rowPrefab, container, "studio embed mode",
-                "Controls how real VS Code, RStudio Desktop, and Beekeeper Studio attach to the game screen: Docked Overlay (recommended), Native Child (SetParent), or Pop-Out Window.",
+                "Controls how real VS Code, RStudio Desktop, and Beekeeper Studio attach to the game screen: Docked Overlay (recommended) or Pop-Out Window.",
                 "how embedded VS Code, RStudio + tidyverse, and Beekeeper attach", CycleStudioEmbedMode);
             studioSyncButton = AddRow(rowPrefab, container, "studio sync interval",
                 "How often live farm.sqlite and CSV/JSON exports refresh automatically while a studio screen is open (3s, 5s, 10s, or Manual).",
@@ -347,11 +347,9 @@ namespace JavaFarmer.Plugin
         private static void CycleStudioEmbedMode()
         {
             var cur = NativeUI.NativeStudioHost.CurrentEmbedMode;
-            var next = cur == NativeUI.StudioEmbedMode.DockedOverlay
-                ? NativeUI.StudioEmbedMode.NativeChild
-                : cur == NativeUI.StudioEmbedMode.NativeChild
-                    ? NativeUI.StudioEmbedMode.PopOut
-                    : NativeUI.StudioEmbedMode.DockedOverlay;
+            var next = cur == NativeUI.StudioEmbedMode.PopOut
+                ? NativeUI.StudioEmbedMode.DockedOverlay
+                : NativeUI.StudioEmbedMode.PopOut;
             NativeUI.NativeStudioHost.ConfigureEmbedMode(next);
             Refresh();
         }
@@ -410,8 +408,7 @@ namespace JavaFarmer.Plugin
             if (studioEmbedButton != null)
             {
                 var m = NativeUI.NativeStudioHost.CurrentEmbedMode;
-                studioEmbedButton.Text = m == NativeUI.StudioEmbedMode.DockedOverlay ? "Docked"
-                    : m == NativeUI.StudioEmbedMode.NativeChild ? "Child" : "Pop-Out";
+                studioEmbedButton.Text = m == NativeUI.StudioEmbedMode.PopOut ? "Pop-Out" : "Docked";
             }
             if (studioSyncButton != null)
             {

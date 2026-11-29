@@ -187,10 +187,18 @@ func TestNewVersionReplacesOldAndKeepsConfig(t *testing.T) {
 	os.MkdirAll(filepath.Join(st.Dir, "BepInEx/config"), 0o755)
 	os.WriteFile(filepath.Join(st.Dir, "BepInEx/config/javafarmer.plugin.cfg"), []byte("Enabled = false"), 0o644)
 	os.WriteFile(filepath.Join(st.Dir, "BepInEx/config/x.dll"), []byte("MZ"), 0o644)
+	os.MkdirAll(filepath.Join(st.Dir, "BepInEx/plugins/JavaFarmer/studios/vscode-data/User"), 0o755)
+	os.WriteFile(filepath.Join(st.Dir, "BepInEx/plugins/JavaFarmer/studios/vscode-data/User/settings.json"), []byte(`{"editor.fontSize":18}`), 0o644)
+	os.MkdirAll(filepath.Join(st.Dir, "BepInEx/plugins/JavaFarmer/studios/beekeeper-data"), 0o755)
+	os.WriteFile(filepath.Join(st.Dir, "BepInEx/plugins/JavaFarmer/studios/beekeeper-data/saved.sql"), []byte("SELECT 1;"), 0o644)
+	os.WriteFile(filepath.Join(st.Dir, "BepInEx/plugins/JavaFarmer/studios/beekeeper-data/bundled.txt"), []byte("old"), 0o644)
 	os.MkdirAll(filepath.Join(base, "NotOurs"), 0o755)
 	os.MkdirAll(filepath.Join(base, ".tmp-0123456789ab-42"), 0o755)
 
-	cur := open(t, buildExe(t, map[string]string{"Game_Data/new.txt": "v2"}))
+	cur := open(t, buildExe(t, map[string]string{
+		"Game_Data/new.txt": "v2",
+		"BepInEx/plugins/JavaFarmer/studios/beekeeper-data/bundled.txt": "new-bundled",
+	}))
 	st2, err := Prepare(base, cur, nolog)
 	if err != nil {
 		t.Fatal(err)
@@ -213,6 +221,18 @@ func TestNewVersionReplacesOldAndKeepsConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(st2.Dir, "BepInEx/config/x.dll")); err == nil {
 		t.Error("a non-.cfg file was migrated")
+	}
+	gotVs, _ := os.ReadFile(filepath.Join(st2.Dir, "BepInEx/plugins/JavaFarmer/studios/vscode-data/User/settings.json"))
+	if string(gotVs) != `{"editor.fontSize":18}` {
+		t.Errorf("vscode-data not migrated: %q", gotVs)
+	}
+	gotBk, _ := os.ReadFile(filepath.Join(st2.Dir, "BepInEx/plugins/JavaFarmer/studios/beekeeper-data/saved.sql"))
+	if string(gotBk) != "SELECT 1;" {
+		t.Errorf("beekeeper-data not migrated: %q", gotBk)
+	}
+	gotBundled, _ := os.ReadFile(filepath.Join(st2.Dir, "BepInEx/plugins/JavaFarmer/studios/beekeeper-data/bundled.txt"))
+	if string(gotBundled) != "new-bundled" {
+		t.Errorf("bundled studio file was clobbered by migration: %q", gotBundled)
 	}
 }
 

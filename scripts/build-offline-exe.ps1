@@ -4,9 +4,9 @@
       - The Farmer Was Replaced game files
       - BepInEx 5.4.23.6 (SHA-256 verified)
       - Compiled JavaFarmer mod (JavaFarmer.Plugin.dll + JavaFarmer.Compiler.dll + content/)
-      - Portable Visual Studio Code + ALL 13 official language extensions
-      - Portable RStudio Desktop + Portable R + tidyverse (plus DBI, RSQLite, jsonlite)
-      - Portable Beekeeper Studio
+      - Portable Visual Studio Code + ALL 14 official language extensions
+      - Portable RStudio Desktop + Portable R + tidyverse (plus DBI, RSQLite, jsonlite, languageserver)
+      - Portable Beekeeper Studio (Windows x64)
 .PARAMETER GameDir
     Path to your "The Farmer Was Replaced" game installation directory.
 .PARAMETER OutputExe
@@ -54,15 +54,22 @@ $Csproj = Join-Path $Root "src\JavaFarmer.Plugin\JavaFarmer.Plugin.csproj"
 $VersionMatch = Select-String -Path $Csproj -Pattern '<Version>(.*?)</Version>' | Select-Object -First 1
 $Version = if ($VersionMatch) { $VersionMatch.Matches[0].Groups[1].Value } else { "1.0.0" }
 
-# 1. Provision portable VS Code (+13 extensions), RStudio Desktop, portable R + tidyverse, and Beekeeper Studio
+# 1. Provision portable VS Code (+14 extensions), RStudio Desktop, portable R + tidyverse, and Beekeeper Studio (x64)
 if ([string]::IsNullOrWhiteSpace($StudiosDir)) {
     $StudiosDir = Join-Path $Root "studios"
 }
-Write-Host "==> Step 1/5: Preparing offline portable studios (VS Code + 13 ext, RStudio, R + tidyverse, Beekeeper)..." -ForegroundColor Cyan
+Write-Host "==> Step 1/5: Preparing offline portable studios (VS Code + 14 ext, RStudio, R + tidyverse, Beekeeper x64)..." -ForegroundColor Cyan
 & (Join-Path $Root "scripts\setup-studios.ps1") -TargetDir $StudiosDir -ForcePortableRStudio
 if (-not (Test-Path (Join-Path $StudiosDir "vscode\Code.exe"))) { throw "Portable VS Code missing in $StudiosDir\vscode" }
 if (-not ((Test-Path (Join-Path $StudiosDir "rstudio\rstudio.exe")) -or (Test-Path (Join-Path $StudiosDir "rstudio\bin\rstudio.exe")))) { throw "Portable RStudio missing in $StudiosDir\rstudio" }
-if (-not (Get-ChildItem -Path (Join-Path $StudiosDir "beekeeper") -Filter "*.exe" -ErrorAction SilentlyContinue)) { throw "Portable Beekeeper Studio missing in $StudiosDir\beekeeper" }
+if (-not ((Test-Path (Join-Path $StudiosDir "r\bin\x64\Rterm.exe")) -or (Test-Path (Join-Path $StudiosDir "r\bin\x64\R.exe")) -or (Test-Path (Join-Path $StudiosDir "r\bin\R.exe")))) { throw "Portable R runtime missing in $StudiosDir\r" }
+if (-not (Get-ChildItem -Path (Join-Path $StudiosDir "vscode-extensions") -Directory -Filter "reditorsupport.r-syntax-*" -ErrorAction SilentlyContinue)) { throw "REditorSupport.r-syntax extension missing in $StudiosDir\vscode-extensions" }
+$BkExe = Get-ChildItem -Path (Join-Path $StudiosDir "beekeeper") -Filter "*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $BkExe) { throw "Portable Beekeeper Studio missing in $StudiosDir\beekeeper" }
+$BkBytes = [System.IO.File]::ReadAllBytes($BkExe.FullName)
+$BkPeOff = if ($BkBytes.Length -ge 64 -and $BkBytes[0] -eq 0x4D -and $BkBytes[1] -eq 0x5A) { [BitConverter]::ToInt32($BkBytes, 0x3C) } else { -1 }
+$BkMachine = if ($BkPeOff -ge 0 -and ($BkPeOff + 6) -le $BkBytes.Length) { [BitConverter]::ToUInt16($BkBytes, $BkPeOff + 4) } else { 0 }
+if ($BkMachine -ne 0x8664) { throw "Beekeeper Studio at $($BkExe.FullName) is not Windows x64 (PE machine 0x$($BkMachine.ToString('X4')))." }
 
 # 2. Build JavaFarmer C# mod in Release mode
 $PluginOut = Join-Path $Root "src\JavaFarmer.Plugin\bin\Release\netstandard2.1"
@@ -124,7 +131,7 @@ try {
     if (Test-Path (Join-Path $Root "scripts\prewarm-studios-ram.ps1")) {
         Copy-Item -Path (Join-Path $Root "scripts\prewarm-studios-ram.ps1") -Destination (Join-Path $PluginStage "prewarm-studios-ram.ps1") -Force
     }
-    Write-Host "    Copying portable studios/ (VS Code + 13 ext, RStudio, R + tidyverse, Beekeeper) into single-exe stage..."
+    Write-Host "    Copying portable studios/ (VS Code + 14 ext, RStudio, R + tidyverse, Beekeeper x64) into single-exe stage..."
     Copy-Item -Path $StudiosDir -Destination (Join-Path $PluginStage "studios") -Recurse -Force
 
     # 4. Pack everything into ONE single Windows .exe using Go launcher + jfpack
@@ -167,7 +174,7 @@ try {
     Write-Host "    Output : $OutputExe" -ForegroundColor Green
     Write-Host "    Size   : $SizeMiB MiB" -ForegroundColor Green
     Write-Host "    SHA256 : $OutSha" -ForegroundColor Green
-    Write-Host "    Contains: Game + BepInEx + JavaFarmer Mod + VS Code (13 extensions) + RStudio + R + tidyverse + Beekeeper Studio." -ForegroundColor Green
+    Write-Host "    Contains: Game + BepInEx + JavaFarmer Mod + VS Code (14 extensions) + RStudio + R + tidyverse + Beekeeper Studio (x64)." -ForegroundColor Green
 } finally {
     Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue
 }

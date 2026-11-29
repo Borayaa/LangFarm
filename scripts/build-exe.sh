@@ -3,9 +3,9 @@
 #   - The Farmer Was Replaced game files
 #   - Official BepInEx 5.4.23.6 (SHA-256 verified)
 #   - Compiled JavaFarmer mod (Plugin + Compiler + 10-language docs)
-#   - Portable Visual Studio Code + ALL 13 official language extensions
-#   - Portable RStudio Desktop + Portable R + tidyverse (DBI, RSQLite, jsonlite)
-#   - Portable Beekeeper Studio
+#   - Portable Visual Studio Code + ALL 14 official language extensions
+#   - Portable RStudio Desktop + Portable R + tidyverse (DBI, RSQLite, jsonlite, languageserver)
+#   - Portable Beekeeper Studio (Windows x64)
 # No separate studio installation is required after building — double-click JavaFarmer.exe and play!
 #
 #   scripts/build-exe.sh [--skip-package] [--studios-dir <dir>] [--no-studios]
@@ -58,7 +58,28 @@ if [[ $BUNDLE_STUDIOS -eq 1 ]]; then
     echo "error: portable R runtime missing in $STUDIOS_SRC/r/bin/x64/Rterm.exe (install 'innoextract' or 'wine' on Linux/macOS and re-run)" >&2
     exit 1
   }
+  compgen -G "$STUDIOS_SRC/vscode-extensions/reditorsupport.r-syntax-*" >/dev/null || {
+    echo "error: REditorSupport.r-syntax extension missing in $STUDIOS_SRC/vscode-extensions" >&2
+    exit 1
+  }
   compgen -G "$STUDIOS_SRC/beekeeper/*.exe" >/dev/null || { echo "error: portable Beekeeper Studio missing in $STUDIOS_SRC/beekeeper" >&2; exit 1; }
+  python3 - "$STUDIOS_SRC/beekeeper" <<'PY'
+import struct, sys
+from pathlib import Path
+bk_dir = Path(sys.argv[1])
+exes = sorted(bk_dir.glob("*.exe"))
+if not exes:
+    sys.exit("error: no Beekeeper Studio .exe found")
+data = exes[0].read_bytes()
+if len(data) < 0x40 or data[:2] != b"MZ":
+    sys.exit(f"error: {exes[0]} is not a valid Windows PE executable")
+pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+machine = struct.unpack_from("<H", data, pe_off + 4)[0] if pe_off + 6 <= len(data) and data[pe_off:pe_off+4] == b"PE\x00\x00" else 0
+if machine != 0x8664:
+    sys.exit(f"error: {exes[0]} has PE machine 0x{machine:04X}, expected Windows x64 (0x8664) — delete it and re-run to fetch x64")
+if not (bk_dir / "resources" / "app.asar").exists():
+    print("warning: Beekeeper Studio is still packed as NSIS portable (install 7z/p7zip to unpack for instant boot)", file=sys.stderr)
+PY
 fi
 
 # Host-side Go tools must not inherit a cross-compile target from the caller's shell.
@@ -105,7 +126,7 @@ PLUGIN_STAGE="$STAGE/BepInEx/plugins/JavaFarmer"
 [[ -f "$ROOT/scripts/prewarm-studios-ram.ps1" ]] && cp "$ROOT/scripts/prewarm-studios-ram.ps1" "$PLUGIN_STAGE/prewarm-studios-ram.ps1"
 
 if [[ $BUNDLE_STUDIOS -eq 1 ]]; then
-  echo "==> Embedding portable studios (VS Code + 13 ext, RStudio + R + tidyverse, Beekeeper Studio) into single .exe stage"
+  echo "==> Embedding portable studios (VS Code + 14 ext, RStudio + R + tidyverse, Beekeeper Studio x64) into single .exe stage"
   mkdir -p "$PLUGIN_STAGE/studios"
   cp -R "$STUDIOS_SRC"/. "$PLUGIN_STAGE/studios/"
 fi

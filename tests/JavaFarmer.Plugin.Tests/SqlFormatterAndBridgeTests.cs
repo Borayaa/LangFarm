@@ -292,11 +292,24 @@ namespace JavaFarmer.Plugin.Tests
 
             string bkWineNsis = Win32StudioEmbedder.BuildLaunchArguments(StudioScreenKind.Beekeeper, "Beekeeper Studio.exe", "/save", isWine: true, isUnpackedBeekeeper: false);
             Assert.Contains("--no-sandbox", bkWineNsis);
+            Assert.Contains("--disable-gpu", bkWineNsis);
+            Assert.Contains("--disable-gpu-compositing", bkWineNsis);
             Assert.DoesNotContain("--user-data-dir", bkWineNsis);
 
             string bkNativeUnpacked = Win32StudioEmbedder.BuildLaunchArguments(StudioScreenKind.Beekeeper, "Beekeeper Studio.exe", "/save", isWine: false, isUnpackedBeekeeper: true);
             Assert.DoesNotContain("--no-sandbox", bkNativeUnpacked);
+            Assert.DoesNotContain("--disable-gpu", bkNativeUnpacked);
             Assert.Contains("--user-data-dir", bkNativeUnpacked);
+
+            string bkRetryGpu = Win32StudioEmbedder.BuildLaunchArguments(StudioScreenKind.VSCode, "Code.exe", "/save", isWine: false, isUnpackedBeekeeper: true, forceDisableGpu: true);
+            Assert.Contains("--disable-gpu --disable-gpu-compositing", bkRetryGpu);
+
+            Assert.False(Win32StudioEmbedder.ShouldUseLayeredCloak(isWine: true));
+            Assert.True(Win32StudioEmbedder.ShouldUseLayeredCloak(isWine: false));
+
+            string tasksJson = StudioWorkspaceSync.BuildVsCodeTasksJson();
+            Assert.Contains("cmd.exe", tasksJson);
+            Assert.DoesNotContain("powershell", tasksJson, StringComparison.OrdinalIgnoreCase);
         }
     }
 }
