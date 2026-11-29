@@ -19,12 +19,15 @@ test('E2E: full companion server lifecycle, concurrent requests, and contract ve
     assert.equal(statusResp.status, 200);
     assert.match(statusResp.headers.get('content-type') || '', /application\/json/);
     const status = await statusResp.json();
-    assert.equal(status.vscodeExtensions.length, 13);
+    assert.equal(status.modVersion, '0.2.1');
+    assert.equal(status.vscodeExtensions.length, 14);
+    assert.ok(status.vscodeExtensions.includes('REditorSupport.r-syntax'));
     assert.equal(status.sqliteTables.length, 19);
     assert.ok(status.tidyversePackages.includes('tidyverse'));
     assert.ok(status.tidyversePackages.includes('dplyr'));
     assert.ok(status.tidyversePackages.includes('ggplot2'));
     assert.ok(status.tidyversePackages.includes('RSQLite'));
+    assert.ok(status.tidyversePackages.includes('languageserver'));
     assert.equal(status.nativeButtons.length, 5);
     assert.ok(!status.nativeButtons.some((b) => /F6|F7|F8|F9/i.test(b.label + b.title)));
 

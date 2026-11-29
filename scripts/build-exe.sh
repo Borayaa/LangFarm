@@ -48,12 +48,16 @@ for f in "${GAME_FILES[@]}"; do
   fi
 done
 
-# Always ensure ALL 3 portable studios (+13 VS Code extensions + R + tidyverse) are bundled inside the .exe
+# Always ensure ALL 3 portable studios (+14 VS Code extensions + R + tidyverse) are bundled inside the .exe
 if [[ $BUNDLE_STUDIOS -eq 1 ]]; then
-  echo "==> Ensuring portable VS Code (+13 ext), RStudio + R + tidyverse, and Beekeeper Studio exist in $STUDIOS_SRC"
+  echo "==> Ensuring portable VS Code (+14 ext), RStudio + R + tidyverse, and Beekeeper Studio exist in $STUDIOS_SRC"
   python3 "$ROOT/scripts/fetch-portable-studios.py" --target "$STUDIOS_SRC"
   [[ -f "$STUDIOS_SRC/vscode/Code.exe" ]] || { echo "error: portable VS Code missing at $STUDIOS_SRC/vscode/Code.exe" >&2; exit 1; }
   [[ -f "$STUDIOS_SRC/rstudio/rstudio.exe" || -f "$STUDIOS_SRC/rstudio/bin/rstudio.exe" ]] || { echo "error: portable RStudio missing in $STUDIOS_SRC/rstudio" >&2; exit 1; }
+  [[ -f "$STUDIOS_SRC/r/bin/x64/Rterm.exe" || -f "$STUDIOS_SRC/r/bin/x64/R.exe" || -f "$STUDIOS_SRC/r/bin/R.exe" ]] || {
+    echo "error: portable R runtime missing in $STUDIOS_SRC/r/bin/x64/Rterm.exe (install 'innoextract' or 'wine' on Linux/macOS and re-run)" >&2
+    exit 1
+  }
   compgen -G "$STUDIOS_SRC/beekeeper/*.exe" >/dev/null || { echo "error: portable Beekeeper Studio missing in $STUDIOS_SRC/beekeeper" >&2; exit 1; }
 fi
 

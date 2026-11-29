@@ -439,21 +439,21 @@ namespace JavaFarmer.Plugin.NativeUI
             topHlg.childAlignment = TextAnchor.MiddleLeft;
 
             NativeUiFactory.CreateTopBarButton(topBar.transform, "< Farm", null,
-                "Return to Farm View", () => SwitchTo(StudioScreenKind.None), 70f, 26f, SubtleBtnColor);
+                "Return to Farm View", () => SwitchTo(StudioScreenKind.None), 74f, 26f, SubtleBtnColor);
 
             AddTopBarDivider(topBar.transform);
 
             navVsCodeBtn = NativeUiFactory.CreateTopBarButton(topBar.transform, "VS Code",
                 StudioLogos.GetSprite(StudioScreenKind.VSCode),
-                "Visual Studio Code (+13 language extensions)", () => SwitchTo(StudioScreenKind.VSCode), 96f, 26f, SubtleBtnColor);
+                "Visual Studio Code (+14 language extensions)", () => SwitchTo(StudioScreenKind.VSCode), 104f, 26f, SubtleBtnColor);
 
             navRStudioBtn = NativeUiFactory.CreateTopBarButton(topBar.transform, "RStudio",
                 StudioLogos.GetSprite(StudioScreenKind.RStudio),
-                "RStudio Desktop (+ portable R & tidyverse)", () => SwitchTo(StudioScreenKind.RStudio), 94f, 26f, SubtleBtnColor);
+                "RStudio Desktop (+ portable R & tidyverse)", () => SwitchTo(StudioScreenKind.RStudio), 102f, 26f, SubtleBtnColor);
 
             navBeekeeperBtn = NativeUiFactory.CreateTopBarButton(topBar.transform, "Beekeeper",
                 StudioLogos.GetSprite(StudioScreenKind.Beekeeper),
-                "Beekeeper Studio (live 19-table farm.sqlite)", () => SwitchTo(StudioScreenKind.Beekeeper), 108f, 26f, SubtleBtnColor);
+                "Beekeeper Studio (live 19-table farm.sqlite)", () => SwitchTo(StudioScreenKind.Beekeeper), 122f, 26f, SubtleBtnColor);
 
             AddTopBarDivider(topBar.transform);
 
@@ -463,7 +463,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 {
                     SyncWorkspaceNow();
                     if (topStatusLabel != null) topStatusLabel.text = "Synced farm.sqlite";
-                }, 54f, 26f, SubtleBtnColor);
+                }, 58f, 26f, SubtleBtnColor);
 
             NativeUiFactory.CreateTopBarButton(topBar.transform, "Pipeline", null,
                 "Run SQL -> R (tidyverse) -> Java farm pipeline",
@@ -471,11 +471,11 @@ namespace JavaFarmer.Plugin.NativeUI
                 {
                     StudioBridgeService.RunPolyglotPipeline(out string msg);
                     if (topStatusLabel != null) topStatusLabel.text = msg;
-                }, 68f, 26f, SubtleBtnColor);
+                }, 80f, 26f, SubtleBtnColor);
 
             installInlineBtn = NativeUiFactory.CreateTopBarButton(topBar.transform, "Install Studios", null,
                 "Download portable VS Code, RStudio + tidyverse & Beekeeper Studio",
-                StartInGameInstaller, 114f, 26f, NativeUiFactory.AccentGreen);
+                StartInGameInstaller, 118f, 26f, NativeUiFactory.AccentGreen);
             installInlineBtn.gameObject.SetActive(false);
 
             var spacer = NativeUiFactory.CreatePanel(topBar.transform, "TopSpacer", Color.clear);
@@ -577,9 +577,9 @@ namespace JavaFarmer.Plugin.NativeUI
                     hidWorkspace = true;
                 }
 
-                if (plusButtonRef != null) plusButtonRef.SetActive(false);
-                if (infoButtonRef != null) infoButtonRef.SetActive(false);
-                if (openCloseButtonRef != null) openCloseButtonRef.SetActive(false);
+                // Never deactivate the game's own native HUD buttons (plusButton/infoButton/openCloseButton):
+                // our dedicated overlayCanvas (sortingOrder = 5000) renders above everything, and leaving
+                // native buttons untouched guarantees they can NEVER disappear when returning to the Farm.
                 if (hudBtnVsCode != null) hudBtnVsCode.SetActive(false);
                 if (hudBtnRStudio != null) hudBtnRStudio.SetActive(false);
                 if (hudBtnBeekeeper != null) hudBtnBeekeeper.SetActive(false);
@@ -588,28 +588,19 @@ namespace JavaFarmer.Plugin.NativeUI
             {
                 embedder.HideAll();
 
-                bool pauseMenuOpen = MainSim.Inst?.menu != null && MainSim.Inst.menu.gameObject.activeInHierarchy;
                 bool researchOpen = MainSim.Inst?.researchMenu != null && MainSim.Inst.researchMenu.IsOpen;
 
                 if (hidWorkspace)
                 {
                     hidWorkspace = false;
-                    if (!pauseMenuOpen && !researchOpen && MainSim.Inst?.workspace != null)
+                    if (!researchOpen && MainSim.Inst?.workspace != null)
                         MainSim.Inst.workspace.gameObject.SetActive(true);
                 }
 
-                if (!pauseMenuOpen)
-                {
-                    if (openCloseButtonRef != null) openCloseButtonRef.SetActive(true);
-                    if (!researchOpen)
-                    {
-                        if (plusButtonRef != null) plusButtonRef.SetActive(true);
-                        if (infoButtonRef != null) infoButtonRef.SetActive(true);
-                        if (hudBtnVsCode != null) hudBtnVsCode.SetActive(true);
-                        if (hudBtnRStudio != null) hudBtnRStudio.SetActive(true);
-                        if (hudBtnBeekeeper != null) hudBtnBeekeeper.SetActive(true);
-                    }
-                }
+                bool showStudioHud = !researchOpen && (plusButtonRef == null || plusButtonRef.activeSelf);
+                if (hudBtnVsCode != null) hudBtnVsCode.SetActive(showStudioHud);
+                if (hudBtnRStudio != null) hudBtnRStudio.SetActive(showStudioHud);
+                if (hudBtnBeekeeper != null) hudBtnBeekeeper.SetActive(showStudioHud);
             }
 
             overlayRoot.SetActive(open);

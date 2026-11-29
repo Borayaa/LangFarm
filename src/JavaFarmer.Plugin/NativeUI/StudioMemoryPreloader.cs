@@ -25,14 +25,28 @@ namespace JavaFarmer.Plugin.NativeUI
 
     public static class StudioMemoryPreloader
     {
-        private const long MinSystemReserveBytes = 1536L * 1024L * 1024L; // Keep >= 1.5 GB free for Windows + Unity
-        private const long DefaultMaxPreloadBytes = 2560L * 1024L * 1024L; // Cap at 2.5 GB of core binaries
-        private const long MaxSingleFileBytes = 512L * 1024L * 1024L;
-        private const int ReadBufferBytes = 2 * 1024 * 1024; // 2 MB sequential read buffer
+        public const int BudgetUnlimitedMB = -1;
+        public const int BudgetOffMB = 0;
+
+        private const long MinSystemReserveBytes = 512L * 1024L * 1024L; // Keep >= 512 MB emergency reserve for OS + Unity
+        private const long DefaultMaxPreloadBytes = long.MaxValue; // Unlimited by default: use as much free RAM as needed
+        private const long MaxSingleFileBytes = 2048L * 1024L * 1024L; // Up to 2 GB per single asset
+        private const int ReadBufferBytes = 4 * 1024 * 1024; // 4 MB high-throughput sequential read buffer
+
+        /// <summary>
+        /// Configured RAM preload budget in MB: -1 = Unlimited (default), 0 = Off, or explicit MB cap (4096, 8192, 16384, 32768).
+        /// </summary>
+        public static int ConfiguredBudgetMB { get; set; } = BudgetUnlimitedMB;
+        public static Action<int> SaveBudgetMB;
 
         private static readonly HashSet<string> CoreBinaryExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             ".exe", ".dll", ".asar", ".pak", ".bin", ".node", ".dat", ".rdb", ".rdx", ".sqlite"
+        };
+
+        private static readonly HashSet<string> ExtendedAssetExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".wasm", ".jar", ".js", ".mjs", ".cjs", ".pyd", ".so", ".css", ".json", ".r", ".rds"
         };
 
         private static readonly string[] HighPriorityNames =
@@ -73,6 +87,26 @@ namespace JavaFarmer.Plugin.NativeUI
             get { lock (syncRoot) return workerThread != null && workerThread.IsAlive; }
         }
 
+        public static string FormatBudgetLabel(int budgetMB)
+        {
+            if (budgetMB < 0) return "Unlimited";
+            if (budgetMB == 0) return "Off";
+            if (budgetMB >= 1024 && budgetMB % 1024 == 0) return (budgetMB / 1024) + " GB";
+            return budgetMB + " MB";
+        }
+
+        public static int NextBudgetPresetMB(int currentMB)
+        {
+            if (currentMB < 0) return 4096;
+            if (currentMB == BudgetOffMB) return BudgetUnlimitedMB;
+            if (currentMB < 4096) return 4096;
+            if (currentMB < 8192) return 8192;
+            if (currentMB < 16384) return 16384;
+            if (currentMB < 32768) return 32768;
+            if (currentMB == 32768) return BudgetOffMB;
+            return BudgetUnlimitedMB;
+        }
+
         /// <summary>Starts asynchronous background RAM pre-loading on game startup (idempotent).</summary>
         public static void StartAsync(string pluginDir, string activeSaveDir = null)
         {
@@ -80,48 +114,83 @@ namespace JavaFarmer.Plugin.NativeUI
             {
                 if (started) return;
                 started = true;
-                cts = new CancellationTokenSource();
-                var token = cts.Token;
-
-                workerThread = new Thread(() =>
-                {
-                    try
-                    {
-                        long availBytes = QueryAvailablePhysicalMemoryBytes();
-                        long budget = ComputePreloadBudgetBytes(availBytes, DefaultMaxPreloadBytes);
-                        if (budget <= 0)
-                        {
-                            Log.Info("StudioMemoryPreloader: skipped (low available RAM).");
-                            return;
-                        }
-
-                        string studiosRoot = Path.Combine(pluginDir ?? ".", "studios");
-                        var assets = DiscoverCoreBinaryAssets(studiosRoot, activeSaveDir);
-                        if (assets.Count == 0) return;
-
-                        var report = PreloadAssetsIntoRam(assets, budget, token);
-                        lock (syncRoot) lastReport = report;
-
-                        double mb = report.BytesLoaded / (1024.0 * 1024.0);
-                        Log.Info(string.Format(
-                            "StudioMemoryPreloader: preloaded {0} core binary assets ({1:F1} MB) into RAM in {2} ms{3}.",
-                            report.FilesLoaded,
-                            mb,
-                            report.ElapsedMs,
-                            report.UsedWin32Prefetch ? " [PrefetchVirtualMemory]" : " [SequentialScan]"));
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Warn("StudioMemoryPreloader stopped: " + ex.Message);
-                    }
-                })
-                {
-                    Name = "JavaFarmer_StudioRamPreloader",
-                    IsBackground = true,
-                    Priority = ThreadPriority.BelowNormal
-                };
-                workerThread.Start();
+                LaunchWorkerLocked(pluginDir, activeSaveDir);
             }
+        }
+
+        /// <summary>Cancels any previous preload pass and immediately re-runs with the updated ConfiguredBudgetMB.</summary>
+        public static void RestartAsync(string pluginDir, string activeSaveDir = null)
+        {
+            lock (syncRoot)
+            {
+                try { cts?.Cancel(); } catch { }
+                try { cts?.Dispose(); } catch { }
+                cts = null;
+                workerThread = null;
+                started = true;
+                if (ConfiguredBudgetMB == BudgetOffMB)
+                {
+                    lastReport = new PreloadReport { BudgetBytes = 0 };
+                    return;
+                }
+                LaunchWorkerLocked(pluginDir, activeSaveDir);
+            }
+        }
+
+        private static void LaunchWorkerLocked(string pluginDir, string activeSaveDir)
+        {
+            cts = new CancellationTokenSource();
+            var token = cts.Token;
+            int budgetMB = ConfiguredBudgetMB;
+
+            workerThread = new Thread(() =>
+            {
+                try
+                {
+                    if (budgetMB == BudgetOffMB)
+                    {
+                        lock (syncRoot) lastReport = new PreloadReport { BudgetBytes = 0 };
+                        Log.Info("StudioMemoryPreloader: disabled by user config (Off).");
+                        return;
+                    }
+
+                    long availBytes = QueryAvailablePhysicalMemoryBytes();
+                    long maxCap = budgetMB < 0 ? DefaultMaxPreloadBytes : (long)budgetMB * 1024L * 1024L;
+                    long budget = ComputePreloadBudgetBytes(availBytes, maxCap);
+                    if (budget <= 0)
+                    {
+                        Log.Info("StudioMemoryPreloader: skipped (low available RAM).");
+                        return;
+                    }
+
+                    bool includeExtended = budgetMB < 0 || budgetMB > 2560;
+                    string studiosRoot = Path.Combine(pluginDir ?? ".", "studios");
+                    var assets = DiscoverCoreBinaryAssets(studiosRoot, activeSaveDir, includeExtended);
+                    if (assets.Count == 0) return;
+
+                    var report = PreloadAssetsIntoRam(assets, budget, token);
+                    lock (syncRoot) lastReport = report;
+
+                    double mb = report.BytesLoaded / (1024.0 * 1024.0);
+                    Log.Info(string.Format(
+                        "StudioMemoryPreloader: preloaded {0} studio assets ({1:F1} MB / budget {2}) into RAM in {3} ms{4}.",
+                        report.FilesLoaded,
+                        mb,
+                        FormatBudgetLabel(budgetMB),
+                        report.ElapsedMs,
+                        report.UsedWin32Prefetch ? " [PrefetchVirtualMemory]" : " [SequentialScan]"));
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("StudioMemoryPreloader stopped: " + ex.Message);
+                }
+            })
+            {
+                Name = "JavaFarmer_StudioRamPreloader",
+                IsBackground = true,
+                Priority = ThreadPriority.BelowNormal
+            };
+            workerThread.Start();
         }
 
         public static void StopAndRelease()
@@ -145,9 +214,17 @@ namespace JavaFarmer.Plugin.NativeUI
             return !string.IsNullOrEmpty(ext) && CoreBinaryExtensions.Contains(ext);
         }
 
+        public static bool IsPreloadableAsset(string filePath, bool includeExtended)
+        {
+            if (IsCoreBinaryAsset(filePath)) return true;
+            if (!includeExtended || string.IsNullOrWhiteSpace(filePath)) return false;
+            string ext = Path.GetExtension(filePath);
+            return !string.IsNullOrEmpty(ext) && ExtendedAssetExtensions.Contains(ext);
+        }
+
         /// <summary>
         /// Assigns load priority so the hottest executables, Electron snapshots, ASAR archives,
-        /// R runtime DLLs, and live farm.sqlite enter RAM first before secondary extension DLLs.
+        /// R runtime DLLs, and live farm.sqlite enter RAM first before secondary extension JS/WASM/JAR files.
         /// </summary>
         public static int ComputeAssetPriority(string filePath)
         {
@@ -162,15 +239,17 @@ namespace JavaFarmer.Plugin.NativeUI
             string ext = Path.GetExtension(name);
             if (ext == ".asar" || ext == ".pak" || ext == ".bin") return 600;
             if (ext == ".exe") return 550;
-            if (ext == ".dll" || ext == ".node") return 450;
-            if (ext == ".rdb" || ext == ".rdx") return 350;
+            if (ext == ".dll" || ext == ".node" || ext == ".so" || ext == ".pyd") return 450;
+            if (ext == ".wasm" || ext == ".jar") return 400;
+            if (ext == ".rdb" || ext == ".rdx" || ext == ".rds") return 350;
             if (ext == ".dat" || ext == ".sqlite") return 300;
+            if (ext == ".js" || ext == ".mjs" || ext == ".cjs") return 220;
             return 100;
         }
 
         /// <summary>
-        /// Computes how many bytes can safely be pre-loaded into RAM while reserving at least
-        /// 1.5 GB for Windows and Unity. Returns 0 if free physical RAM is below the safety floor.
+        /// Computes how many bytes can safely be pre-loaded into RAM while reserving a 512 MB emergency
+        /// buffer for the OS and Unity. Pass long.MaxValue for Unlimited (all available RAM).
         /// </summary>
         public static long ComputePreloadBudgetBytes(long availablePhysicalBytes, long maxCapBytes = DefaultMaxPreloadBytes)
         {
@@ -182,16 +261,16 @@ namespace JavaFarmer.Plugin.NativeUI
 
         /// <summary>
         /// Walks studios/ (vscode, rstudio, r, r-library, beekeeper, vscode-extensions) and optional
-        /// active save folder, returning core binary files sorted by startup priority.
+        /// active save folder, returning studio files sorted by startup priority.
         /// </summary>
-        public static List<string> DiscoverCoreBinaryAssets(string studiosRoot, string activeSaveDir = null)
+        public static List<string> DiscoverCoreBinaryAssets(string studiosRoot, string activeSaveDir = null, bool includeExtended = false)
         {
             var found = new List<(string Path, int Priority, long Length)>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            void AddIfBinary(string path)
+            void AddIfAsset(string path)
             {
-                if (!IsCoreBinaryAsset(path)) return;
+                if (!IsPreloadableAsset(path, includeExtended)) return;
                 if (!seen.Add(path)) return;
                 try
                 {
@@ -203,16 +282,17 @@ namespace JavaFarmer.Plugin.NativeUI
             }
 
             if (!string.IsNullOrWhiteSpace(activeSaveDir))
-                AddIfBinary(Path.Combine(activeSaveDir, "farm.sqlite"));
+                AddIfAsset(Path.Combine(activeSaveDir, "farm.sqlite"));
 
             if (!string.IsNullOrWhiteSpace(studiosRoot) && Directory.Exists(studiosRoot))
             {
                 string[] subdirs = { "vscode", "beekeeper", "rstudio", "r", "r-library", "vscode-extensions" };
+                int depth = includeExtended ? 10 : 5;
                 foreach (var sub in subdirs)
                 {
                     string dir = Path.Combine(studiosRoot, sub);
                     if (!Directory.Exists(dir)) continue;
-                    WalkDirSafe(dir, AddIfBinary, maxDepth: 5);
+                    WalkDirSafe(dir, AddIfAsset, maxDepth: depth);
                 }
             }
 
@@ -323,18 +403,18 @@ namespace JavaFarmer.Plugin.NativeUI
         /// Raises the soft minimum working-set floor of a running studio process (VS Code / RStudio / Beekeeper)
         /// so Windows Memory Manager keeps its pages resident in physical RAM while hidden on the Farm screen.
         /// </summary>
-        public static bool ProtectStudioProcessWorkingSet(uint pid, long minWorkingSetBytes = 192L * 1024L * 1024L, long maxWorkingSetBytes = 2048L * 1024L * 1024L)
+        public static bool ProtectStudioProcessWorkingSet(uint pid, long minWorkingSetBytes = 512L * 1024L * 1024L, long maxWorkingSetBytes = 8192L * 1024L * 1024L)
         {
-            if (!Win32StudioEmbedder.IsWindowsPlatform || pid == 0) return false;
+            if (!Win32StudioEmbedder.IsWindowsPlatform || pid == 0 || ConfiguredBudgetMB == BudgetOffMB) return false;
             IntPtr hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
             if (hProc == IntPtr.Zero) return false;
             try
             {
-                // Soft minimum (QUOTA_LIMITS_HARDWS_MIN_DISABLE = 2, MAX_DISABLE = 8): asks Windows to prefer
-                // keeping pages resident without failing if physical RAM gets tight.
+                // Soft minimum (QUOTA_LIMITS_HARDWS_MIN_DISABLE = 2, MAX_DISABLE = 8): asks Windows to keep
+                // all studio pages hot in physical RAM without hard-failing if system memory gets tight.
                 return SetProcessWorkingSetSizeEx(
                     hProc,
-                    new UIntPtr((ulong)Math.Max(64L * 1024L * 1024L, minWorkingSetBytes)),
+                    new UIntPtr((ulong)Math.Max(128L * 1024L * 1024L, minWorkingSetBytes)),
                     new UIntPtr((ulong)Math.Max(minWorkingSetBytes * 2L, maxWorkingSetBytes)),
                     QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
             }
@@ -388,8 +468,9 @@ namespace JavaFarmer.Plugin.NativeUI
 
         private static long QueryAvailablePhysicalMemoryBytes()
         {
+            const long FallbackAvailableBytes = 16L * 1024L * 1024L * 1024L;
             if (!Win32StudioEmbedder.IsWindowsPlatform)
-                return DefaultMaxPreloadBytes + MinSystemReserveBytes;
+                return FallbackAvailableBytes;
             try
             {
                 var mem = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX)) };
@@ -397,7 +478,7 @@ namespace JavaFarmer.Plugin.NativeUI
                     return (long)Math.Min(mem.ullAvailPhys, (ulong)long.MaxValue);
             }
             catch { }
-            return DefaultMaxPreloadBytes + MinSystemReserveBytes;
+            return FallbackAvailableBytes;
         }
 
         // ------------------------------------------------------------------ Win32 P/Invoke

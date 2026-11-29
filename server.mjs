@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const MOD_VERSION = '0.2.0';
+export const MOD_VERSION = '0.2.1';
 export function resolvePort(envPort = process.env.PORT) {
   return Number(envPort || 3000);
 }
@@ -15,6 +15,7 @@ const VSCODE_EXTENSIONS = [
   'vscjava.vscode-java-pack',
   'redhat.java',
   'REditorSupport.r',
+  'REditorSupport.r-syntax',
   'alexcvzz.vscode-sqlite',
   'mtxr.sqltools',
   'mtxr.sqltools-driver-sqlite',
@@ -38,6 +39,7 @@ const R_TIDYVERSE_PACKAGES = [
   'DBI',
   'RSQLite',
   'jsonlite',
+  'languageserver',
 ];
 
 const SQLITE_TABLES = [
@@ -69,7 +71,7 @@ export const STUDIO_LOGOS = {
 };
 
 const NATIVE_BUTTONS = [
-  { logo: 'vscode', label: 'VS Code', title: 'Visual Studio Code', desc: 'Pre-warmed for instant 0ms launch replacing the game screen with all 13 official language extensions, IntelliSense stubs, diagnostics, and Run/Stop/Pipeline tasks.' },
+  { logo: 'vscode', label: 'VS Code', title: 'Visual Studio Code', desc: 'Pre-warmed for instant 0ms launch replacing the game screen with all 14 official language extensions, IntelliSense stubs, diagnostics, and Run/Stop/Pipeline tasks.' },
   { logo: 'rstudio', label: 'RStudio', title: 'RStudio + Tidyverse', desc: 'Pre-warmed for instant 0ms launch replacing the game screen with tidyverse, DBI, RSQLite, jsonlite, farm_send(), farm_highlight(), and farm_save_plot().' },
   { logo: 'beekeeper', label: 'Beekeeper', title: 'Beekeeper Studio', desc: 'Pre-warmed for instant 0ms launch replacing the game screen connected to live farm.sqlite with 19 tables, persistent CREATE VIEW views, and CSV/JSON exports.' },
   { label: 'Pipeline', title: 'SQL -> R -> Java', desc: 'Runs pipeline.sql, pipeline.R, and pipeline.java in sequence and bridges their results through polyglot_bus.' },

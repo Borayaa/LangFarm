@@ -42,6 +42,7 @@ $VsCodeExtensions = @(
     "vscjava.vscode-java-pack",
     "redhat.java",
     "REditorSupport.r",
+    "REditorSupport.r-syntax",
     "alexcvzz.vscode-sqlite",
     "mtxr.sqltools",
     "mtxr.sqltools-driver-sqlite",
@@ -56,7 +57,8 @@ $RPackages = @(
     "tidyverse",
     "DBI",
     "RSQLite",
-    "jsonlite"
+    "jsonlite",
+    "languageserver"
 )
 
 Emit-Progress 2 "Preparing portable studios workspace..."

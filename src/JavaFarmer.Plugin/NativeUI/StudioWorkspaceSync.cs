@@ -33,6 +33,7 @@ namespace JavaFarmer.Plugin.NativeUI
             "vscjava.vscode-java-pack",
             "redhat.java",
             "REditorSupport.r",
+            "REditorSupport.r-syntax",
             "alexcvzz.vscode-sqlite",
             "mtxr.sqltools",
             "mtxr.sqltools-driver-sqlite",
@@ -139,19 +140,77 @@ namespace JavaFarmer.Plugin.NativeUI
             {
                 if (Directory.Exists(rRoot))
                 {
-                    if (File.Exists(Path.Combine(rRoot, "bin", "x64", "R.exe")) ||
-                        File.Exists(Path.Combine(rRoot, "bin", "R.exe")))
+                    if (HasRExecutable(rRoot))
                         return rRoot;
                     foreach (var sub in Directory.GetDirectories(rRoot))
                     {
-                        if (File.Exists(Path.Combine(sub, "bin", "x64", "R.exe")) ||
-                            File.Exists(Path.Combine(sub, "bin", "R.exe")))
+                        if (HasRExecutable(sub))
                             return sub;
                     }
                 }
             }
             catch { }
+
+            // Fallback: discover system-installed R under C:\Program Files\R\R-x.y.z
+            try
+            {
+                string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles) ?? "";
+                string sysRRoot = Path.Combine(progFiles, "R");
+                if (!string.IsNullOrEmpty(progFiles) && Directory.Exists(sysRRoot))
+                {
+                    var dirs = Directory.GetDirectories(sysRRoot);
+                    Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+                    for (int i = dirs.Length - 1; i >= 0; i--)
+                    {
+                        if (HasRExecutable(dirs[i]))
+                            return dirs[i];
+                    }
+                }
+            }
+            catch { }
+
             return null;
+        }
+
+        private static bool HasRExecutable(string rHome)
+        {
+            return File.Exists(Path.Combine(rHome, "bin", "x64", "Rterm.exe")) ||
+                   File.Exists(Path.Combine(rHome, "bin", "x64", "R.exe")) ||
+                   File.Exists(Path.Combine(rHome, "bin", "Rterm.exe")) ||
+                   File.Exists(Path.Combine(rHome, "bin", "R.exe"));
+        }
+
+        public static string GetBundledRBinDir()
+        {
+            string rHome = GetBundledRHomeDir();
+            if (string.IsNullOrEmpty(rHome)) return null;
+            string x64 = Path.Combine(rHome, "bin", "x64");
+            if (File.Exists(Path.Combine(x64, "Rterm.exe")) || File.Exists(Path.Combine(x64, "R.exe")))
+                return x64;
+            string flat = Path.Combine(rHome, "bin");
+            if (File.Exists(Path.Combine(flat, "Rterm.exe")) || File.Exists(Path.Combine(flat, "R.exe")))
+                return flat;
+            return null;
+        }
+
+        public static string GetBundledRExePath()
+        {
+            string binDir = GetBundledRBinDir();
+            if (string.IsNullOrEmpty(binDir)) return null;
+            string rExe = Path.Combine(binDir, "R.exe");
+            if (File.Exists(rExe)) return rExe;
+            string rTerm = Path.Combine(binDir, "Rterm.exe");
+            return File.Exists(rTerm) ? rTerm : null;
+        }
+
+        public static string GetBundledRTermPath()
+        {
+            string binDir = GetBundledRBinDir();
+            if (string.IsNullOrEmpty(binDir)) return null;
+            string rTerm = Path.Combine(binDir, "Rterm.exe");
+            if (File.Exists(rTerm)) return rTerm;
+            string rExe = Path.Combine(binDir, "R.exe");
+            return File.Exists(rExe) ? rExe : null;
         }
 
         public static string GetBundledRscriptPath()
@@ -174,6 +233,13 @@ namespace JavaFarmer.Plugin.NativeUI
             }
             catch { }
             return null;
+        }
+
+        public static bool HasBundledRLanguageServer()
+        {
+            string lib = GetBundledRLibraryDir();
+            if (string.IsNullOrEmpty(lib)) return false;
+            return Directory.Exists(Path.Combine(lib, "languageserver"));
         }
 
         /// <summary>
@@ -280,7 +346,8 @@ namespace JavaFarmer.Plugin.NativeUI
 
         /// <summary>
         /// Ensures portable VS Code's User/settings.json disables session restoration, welcome tabs,
-        /// workspace trust modals, and close prompts so it always embeds cleanly inside the game screen.
+        /// workspace trust modals, extension auto-updates, and configures the bundled R runtime so
+        /// the R extension never fails with an empty R path or missing languageserver.
         /// </summary>
         public static void EnsureVsCodeUserSettings(string userDataDir)
         {
@@ -291,7 +358,9 @@ namespace JavaFarmer.Plugin.NativeUI
                 Directory.CreateDirectory(userDir);
                 string settingsPath = Path.Combine(userDir, "settings.json");
                 string existing = File.Exists(settingsPath) ? File.ReadAllText(settingsPath) : "";
-                string merged = MergeVsCodeUserSettingsJson(existing);
+                string rExe = GetBundledRExePath();
+                bool enableRLsp = !string.IsNullOrEmpty(rExe) && HasBundledRLanguageServer();
+                string merged = MergeVsCodeUserSettingsJson(existing, rExe, enableRLsp);
                 if (!string.Equals(existing, merged, StringComparison.Ordinal))
                     File.WriteAllText(settingsPath, merged, new UTF8Encoding(false));
             }
@@ -300,48 +369,79 @@ namespace JavaFarmer.Plugin.NativeUI
 
         public static string MergeVsCodeUserSettingsJson(string existingJson)
         {
-            var required = new (string Key, string ValueLiteral)[]
+            return MergeVsCodeUserSettingsJson(existingJson, rExePath: null, enableRLsp: false);
+        }
+
+        public static string MergeVsCodeUserSettingsJson(string existingJson, string rExePath, bool enableRLsp)
+        {
+            var required = new List<(string Key, string ValueLiteral, bool ForceUpdate)>
             {
-                ("window.restoreWindows", "\"none\""),
-                ("window.newWindowDimensions", "\"default\""),
-                ("workbench.startupEditor", "\"none\""),
-                ("window.confirmBeforeClose", "\"never\""),
-                ("window.titleBarStyle", "\"custom\""),
-                ("security.workspace.trust.enabled", "false"),
-                ("telemetry.telemetryLevel", "\"off\""),
-                ("update.mode", "\"none\"")
+                ("window.restoreWindows", "\"none\"", false),
+                ("window.newWindowDimensions", "\"default\"", false),
+                ("workbench.startupEditor", "\"none\"", false),
+                ("window.confirmBeforeClose", "\"never\"", false),
+                ("window.titleBarStyle", "\"custom\"", false),
+                ("security.workspace.trust.enabled", "false", false),
+                ("telemetry.telemetryLevel", "\"off\"", false),
+                ("update.mode", "\"none\"", false),
+                ("extensions.autoCheckUpdates", "false", false),
+                ("extensions.autoUpdate", "false", false),
+                ("r.lsp.enabled", enableRLsp ? "true" : "false", true),
+                ("r.lsp.diagnostics", enableRLsp ? "true" : "false", true),
             };
+
+            if (!string.IsNullOrWhiteSpace(rExePath))
+            {
+                string escaped = "\"" + rExePath.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+                required.Add(("r.rpath.windows", escaped, true));
+                required.Add(("r.rterm.windows", escaped, true));
+            }
 
             string trimmed = (existingJson ?? "").Trim();
             if (string.IsNullOrEmpty(trimmed) || trimmed == "{}" || !trimmed.StartsWith("{") || !trimmed.EndsWith("}"))
             {
                 var sb = new StringBuilder();
                 sb.AppendLine("{");
-                for (int i = 0; i < required.Length; i++)
+                for (int i = 0; i < required.Count; i++)
                 {
                     sb.Append("  \"").Append(required[i].Key).Append("\": ").Append(required[i].ValueLiteral);
-                    sb.AppendLine(i + 1 < required.Length ? "," : "");
+                    sb.AppendLine(i + 1 < required.Count ? "," : "");
                 }
                 sb.AppendLine("}");
                 return sb.ToString();
             }
 
             string body = trimmed.Substring(1, trimmed.Length - 2).TrimEnd();
+            bool changed = false;
             var toAppend = new List<string>();
             foreach (var item in required)
             {
-                if (body.IndexOf("\"" + item.Key + "\"", StringComparison.OrdinalIgnoreCase) < 0)
+                string keyPattern = "\"" + System.Text.RegularExpressions.Regex.Escape(item.Key) + "\"\\s*:\\s*(?:\"[^\"]*\"|true|false|-?\\d+(?:\\.\\d+)?)";
+                var m = System.Text.RegularExpressions.Regex.Match(body, keyPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (!m.Success)
+                {
                     toAppend.Add("  \"" + item.Key + "\": " + item.ValueLiteral);
+                    changed = true;
+                }
+                else if (item.ForceUpdate)
+                {
+                    string replacement = "\"" + item.Key + "\": " + item.ValueLiteral;
+                    if (!string.Equals(m.Value, replacement, StringComparison.Ordinal))
+                    {
+                        body = body.Substring(0, m.Index) + replacement + body.Substring(m.Index + m.Length);
+                        changed = true;
+                    }
+                }
             }
 
-            if (toAppend.Count == 0) return existingJson;
+            if (!changed) return existingJson;
 
             var merged = new StringBuilder();
             merged.AppendLine("{");
             if (!string.IsNullOrWhiteSpace(body))
             {
                 merged.Append(body);
-                if (!body.EndsWith(",")) merged.Append(',');
+                if (toAppend.Count > 0 && !body.TrimEnd().EndsWith(",")) merged.Append(',');
                 merged.AppendLine();
             }
             for (int i = 0; i < toAppend.Count; i++)
@@ -353,6 +453,30 @@ namespace JavaFarmer.Plugin.NativeUI
             return merged.ToString();
         }
 
+        /// <summary>
+        /// Strips Application-scope VS Code settings from workspace .vscode/settings.json so VS Code
+        /// never displays "Unable to write extensions.autoUpdate to Workspace Settings".
+        /// </summary>
+        public static string StripApplicationScopeSettingsFromWorkspaceJson(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return json;
+            string[] appScopeKeys =
+            {
+                "telemetry.telemetryLevel",
+                "update.mode",
+                "extensions.autoCheckUpdates",
+                "extensions.autoUpdate",
+                "window.titleBarStyle"
+            };
+            string result = json;
+            foreach (var key in appScopeKeys)
+            {
+                string pattern = @"(?m)^[ \t]*""" + System.Text.RegularExpressions.Regex.Escape(key) + @"""\s*:\s*(?:""[^""]*""|true|false),?[ \t]*\r?\n?";
+                result = System.Text.RegularExpressions.Regex.Replace(result, pattern, "");
+            }
+            return result;
+        }
+
         private static void EnsureVsCodeWorkspaceFiles(string saveDir)
         {
             EnsureVsCodeUserSettings(GetVsCodeUserDataDir());
@@ -360,7 +484,7 @@ namespace JavaFarmer.Plugin.NativeUI
             string vscodeDir = Path.Combine(saveDir, ".vscode");
             Directory.CreateDirectory(vscodeDir);
 
-            // .vscode/extensions.json with ALL 10 language extensions
+            // .vscode/extensions.json with ALL 14 official language extensions
             string extFile = Path.Combine(vscodeDir, "extensions.json");
             var sb = new StringBuilder();
             sb.AppendLine("{");
@@ -374,7 +498,7 @@ namespace JavaFarmer.Plugin.NativeUI
             sb.AppendLine("}");
             File.WriteAllText(extFile, sb.ToString(), new UTF8Encoding(false));
 
-            // .vscode/settings.json (fast auto-save so The Farmer Was Replaced hot-reloads edits immediately)
+            // .vscode/settings.json (strictly Workspace-scope settings only — Application-scope keys live in User/settings.json)
             string settingsFile = Path.Combine(vscodeDir, "settings.json");
             if (!File.Exists(settingsFile))
             {
@@ -386,11 +510,6 @@ namespace JavaFarmer.Plugin.NativeUI
   ""editor.autoClosingQuotes"": ""always"",
   ""editor.autoClosingDelete"": ""always"",
   ""editor.formatOnPaste"": true,
-  ""telemetry.telemetryLevel"": ""off"",
-  ""update.mode"": ""none"",
-  ""extensions.autoCheckUpdates"": false,
-  ""extensions.autoUpdate"": false,
-  ""window.titleBarStyle"": ""custom"",
   ""files.exclude"": {
     ""**/*.tmp"": true,
     ""**/*.Rproj.user"": true
@@ -411,6 +530,17 @@ namespace JavaFarmer.Plugin.NativeUI
 }
 ";
                 File.WriteAllText(settingsFile, settingsJson, new UTF8Encoding(false));
+            }
+            else
+            {
+                try
+                {
+                    string existing = File.ReadAllText(settingsFile);
+                    string cleaned = StripApplicationScopeSettingsFromWorkspaceJson(existing);
+                    if (!string.Equals(existing, cleaned, StringComparison.Ordinal))
+                        File.WriteAllText(settingsFile, cleaned, new UTF8Encoding(false));
+                }
+                catch { }
             }
 
             // .vscode/tasks.json: Run Active File on Drone, Stop Drone, Run SQL->R->Java Pipeline, Show Compiler Diagnostics
@@ -659,8 +789,38 @@ pub fn numItems(_: anytype) i32 { return 0; }
                 File.WriteAllText(path, content, new UTF8Encoding(false));
         }
 
+        public static void EnsureRStudioDesktopIni()
+        {
+            string rBinDir = GetBundledRBinDir();
+            if (string.IsNullOrWhiteSpace(rBinDir)) return;
+
+            string forwardBinDir = rBinDir.Replace('\\', '/');
+            string content = "[General]\nRBinDir=" + forwardBinDir + "\n";
+
+            try
+            {
+                string portableIni = Path.Combine(GetRStudioDataDir(), "desktop.ini");
+                File.WriteAllText(portableIni, content, new UTF8Encoding(false));
+            }
+            catch { }
+
+            try
+            {
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                if (!string.IsNullOrWhiteSpace(appData))
+                {
+                    string rsAppDataDir = Path.Combine(appData, "RStudio");
+                    Directory.CreateDirectory(rsAppDataDir);
+                    File.WriteAllText(Path.Combine(rsAppDataDir, "desktop.ini"), content, new UTF8Encoding(false));
+                }
+            }
+            catch { }
+        }
+
         private static void EnsureRStudioWorkspaceFiles(string saveDir, string saveName)
         {
+            EnsureRStudioDesktopIni();
+
             string rprojPath = Path.Combine(saveDir, saveName + ".Rproj");
             if (!File.Exists(rprojPath))
             {

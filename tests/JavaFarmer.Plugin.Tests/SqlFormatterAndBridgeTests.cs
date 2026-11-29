@@ -230,6 +230,15 @@ namespace JavaFarmer.Plugin.Tests
             Assert.True(StudioMemoryPreloader.IsCoreBinaryAsset("app.asar"));
             Assert.True(StudioMemoryPreloader.IsCoreBinaryAsset("dplyr.rdb"));
             Assert.False(StudioMemoryPreloader.IsCoreBinaryAsset("README.md"));
+            Assert.True(StudioMemoryPreloader.IsPreloadableAsset("extension.wasm", includeExtended: true));
+            Assert.True(StudioMemoryPreloader.IsPreloadableAsset("jdtls.jar", includeExtended: true));
+            Assert.Equal("Unlimited", StudioMemoryPreloader.FormatBudgetLabel(StudioMemoryPreloader.BudgetUnlimitedMB));
+            Assert.Equal("Off", StudioMemoryPreloader.FormatBudgetLabel(StudioMemoryPreloader.BudgetOffMB));
+            Assert.Equal("8 GB", StudioMemoryPreloader.FormatBudgetLabel(8192));
+            Assert.Equal(4096, StudioMemoryPreloader.NextBudgetPresetMB(StudioMemoryPreloader.BudgetUnlimitedMB));
+            Assert.Equal(StudioMemoryPreloader.BudgetOffMB, StudioMemoryPreloader.NextBudgetPresetMB(32768));
+            Assert.Equal(StudioMemoryPreloader.BudgetUnlimitedMB, StudioMemoryPreloader.NextBudgetPresetMB(StudioMemoryPreloader.BudgetOffMB));
+            Assert.True(StudioMemoryPreloader.ComputePreloadBudgetBytes(32L * 1024 * 1024 * 1024, long.MaxValue) > 30L * 1024 * 1024 * 1024);
             Assert.True(StudioMemoryPreloader.ComputeAssetPriority("Code.exe") > StudioMemoryPreloader.ComputeAssetPriority("helper.dll"));
             Assert.True(StudioMemoryPreloader.ComputeAssetPriority("app.asar") > StudioMemoryPreloader.ComputeAssetPriority("dplyr.rdb"));
 
@@ -242,20 +251,52 @@ namespace JavaFarmer.Plugin.Tests
                 File.WriteAllBytes(Path.Combine(tempRoot, "vscode", "Code.exe"), new byte[4096]);
                 File.WriteAllBytes(Path.Combine(tempRoot, "rstudio", "rstudio.exe"), new byte[2048]);
                 File.WriteAllBytes(Path.Combine(tempRoot, "beekeeper", "app.asar"), new byte[1024]);
+                File.WriteAllBytes(Path.Combine(tempRoot, "vscode", "bundle.js"), new byte[512]);
                 File.WriteAllText(Path.Combine(tempRoot, "vscode", "notes.txt"), "ignored");
 
-                var assets = StudioMemoryPreloader.DiscoverCoreBinaryAssets(tempRoot);
-                Assert.Equal(3, assets.Count);
-                Assert.EndsWith("Code.exe", assets[0]);
+                var assetsCore = StudioMemoryPreloader.DiscoverCoreBinaryAssets(tempRoot, includeExtended: false);
+                Assert.Equal(3, assetsCore.Count);
+                Assert.EndsWith("Code.exe", assetsCore[0]);
 
-                var report = StudioMemoryPreloader.PreloadAssetsIntoRam(assets, 1024 * 1024, System.Threading.CancellationToken.None);
-                Assert.Equal(3, report.FilesLoaded);
-                Assert.Equal(4096 + 2048 + 1024, report.BytesLoaded);
+                var assetsAll = StudioMemoryPreloader.DiscoverCoreBinaryAssets(tempRoot, includeExtended: true);
+                Assert.Equal(4, assetsAll.Count);
+
+                var report = StudioMemoryPreloader.PreloadAssetsIntoRam(assetsAll, 1024 * 1024, System.Threading.CancellationToken.None);
+                Assert.Equal(4, report.FilesLoaded);
+                Assert.Equal(4096 + 2048 + 1024 + 512, report.BytesLoaded);
             }
             finally
             {
                 try { Directory.Delete(tempRoot, true); } catch { }
             }
+        }
+
+        [Fact]
+        public void VsCodeSettingsSanitization_AndWineBeekeeperLaunchArgs_WorkCleanly()
+        {
+            Assert.Contains("REditorSupport.r-syntax", StudioWorkspaceSync.AllVsCodeExtensions);
+
+            string dirtyWorkspace = "{\n  \"files.autoSave\": \"afterDelay\",\n  \"extensions.autoUpdate\": false,\n  \"extensions.autoCheckUpdates\": false,\n  \"update.mode\": \"none\",\n  \"telemetry.telemetryLevel\": \"off\",\n  \"window.titleBarStyle\": \"custom\"\n}\n";
+            string cleaned = StudioWorkspaceSync.StripApplicationScopeSettingsFromWorkspaceJson(dirtyWorkspace);
+            Assert.Contains("files.autoSave", cleaned);
+            Assert.DoesNotContain("extensions.autoUpdate", cleaned);
+            Assert.DoesNotContain("window.titleBarStyle", cleaned);
+
+            string userNoR = StudioWorkspaceSync.MergeVsCodeUserSettingsJson("{}", null, false);
+            Assert.Contains("\"r.lsp.enabled\": false", userNoR);
+            Assert.Contains("\"extensions.autoUpdate\": false", userNoR);
+
+            string userWithR = StudioWorkspaceSync.MergeVsCodeUserSettingsJson(userNoR, @"C:\studios\r\bin\x64\R.exe", true);
+            Assert.Contains("\"r.lsp.enabled\": true", userWithR);
+            Assert.Contains("C:\\\\studios\\\\r\\\\bin\\\\x64\\\\R.exe", userWithR);
+
+            string bkWineNsis = Win32StudioEmbedder.BuildLaunchArguments(StudioScreenKind.Beekeeper, "Beekeeper Studio.exe", "/save", isWine: true, isUnpackedBeekeeper: false);
+            Assert.Contains("--no-sandbox", bkWineNsis);
+            Assert.DoesNotContain("--user-data-dir", bkWineNsis);
+
+            string bkNativeUnpacked = Win32StudioEmbedder.BuildLaunchArguments(StudioScreenKind.Beekeeper, "Beekeeper Studio.exe", "/save", isWine: false, isUnpackedBeekeeper: true);
+            Assert.DoesNotContain("--no-sandbox", bkNativeUnpacked);
+            Assert.Contains("--user-data-dir", bkNativeUnpacked);
         }
     }
 }

@@ -107,10 +107,45 @@ namespace JavaFarmer.Plugin.NativeUI
             return sessions.TryGetValue(kind, out var s) && IsValidWindow(s.Hwnd) && !s.PrewarmCloaked;
         }
 
+        private const float LaunchWaitTimeoutSeconds = 90f;
+        private static bool? cachedIsWine;
+
+        public static bool IsRunningUnderWine()
+        {
+            if (cachedIsWine.HasValue) return cachedIsWine.Value;
+            if (!IsWindowsPlatform)
+            {
+                cachedIsWine = false;
+                return false;
+            }
+            try
+            {
+                IntPtr hNtdll = GetModuleHandle("ntdll.dll");
+                cachedIsWine = hNtdll != IntPtr.Zero && GetProcAddress(hNtdll, "wine_get_version") != IntPtr.Zero;
+            }
+            catch
+            {
+                cachedIsWine = false;
+            }
+            return cachedIsWine.Value;
+        }
+
+        public static bool IsUnpackedBeekeeperExecutable(string exePath)
+        {
+            if (string.IsNullOrWhiteSpace(exePath)) return false;
+            try
+            {
+                string dir = Path.GetDirectoryName(exePath);
+                if (string.IsNullOrEmpty(dir)) return false;
+                return File.Exists(Path.Combine(dir, "resources", "app.asar"));
+            }
+            catch { return false; }
+        }
+
         public bool IsLaunching(StudioScreenKind kind)
         {
             return sessions.TryGetValue(kind, out var s) && !IsValidWindow(s.Hwnd) &&
-                   Time.unscaledTime - s.LaunchTime < 40f;
+                   Time.unscaledTime - s.LaunchTime < LaunchWaitTimeoutSeconds;
         }
 
         /// <summary>
@@ -292,7 +327,7 @@ namespace JavaFarmer.Plugin.NativeUI
                 }
 
                 // Already booting in background prewarm — do NOT spawn a second copy!
-                if (Time.unscaledTime - existing.LaunchTime < 40f)
+                if (Time.unscaledTime - existing.LaunchTime < LaunchWaitTimeoutSeconds)
                 {
                     existing.StatusText = "Opening " + StudioWorkspaceSync.StudioDisplayName(kind) + "...";
                     message = existing.StatusText;
@@ -524,26 +559,42 @@ namespace JavaFarmer.Plugin.NativeUI
 
                 if (!useShell)
                 {
-                    if (kind == StudioScreenKind.RStudio)
+                    bool isWine = IsRunningUnderWine();
+                    if (isWine)
+                        psi.EnvironmentVariables["ELECTRON_DISABLE_SANDBOX"] = "1";
+
+                    string bundledR = StudioWorkspaceSync.GetBundledRHomeDir();
+                    string rBinDir = StudioWorkspaceSync.GetBundledRBinDir();
+                    string bundledRLib = StudioWorkspaceSync.GetBundledRLibraryDir();
+
+                    if (kind == StudioScreenKind.RStudio || kind == StudioScreenKind.VSCode)
                     {
-                        string bundledR = StudioWorkspaceSync.GetBundledRHomeDir();
                         if (!string.IsNullOrEmpty(bundledR))
-                        {
-                            string rBin = File.Exists(Path.Combine(bundledR, "bin", "x64", "R.exe"))
-                                ? Path.Combine(bundledR, "bin", "x64", "R.exe")
-                                : Path.Combine(bundledR, "bin", "R.exe");
-                            psi.EnvironmentVariables["RSTUDIO_WHICH_R"] = rBin;
                             psi.EnvironmentVariables["R_HOME"] = bundledR;
-                        }
-                        string bundledRLib = StudioWorkspaceSync.GetBundledRLibraryDir();
                         if (!string.IsNullOrEmpty(bundledRLib))
                             psi.EnvironmentVariables["R_LIBS_USER"] = bundledRLib;
+                        if (!string.IsNullOrEmpty(rBinDir))
+                        {
+                            string existingPath = psi.EnvironmentVariables.ContainsKey("PATH")
+                                ? psi.EnvironmentVariables["PATH"]
+                                : (Environment.GetEnvironmentVariable("PATH") ?? "");
+                            if (existingPath.IndexOf(rBinDir, StringComparison.OrdinalIgnoreCase) < 0)
+                                psi.EnvironmentVariables["PATH"] = rBinDir + Path.PathSeparator + existingPath;
+                        }
+                    }
+
+                    if (kind == StudioScreenKind.RStudio)
+                    {
+                        StudioWorkspaceSync.EnsureRStudioDesktopIni();
+                        string rTerm = StudioWorkspaceSync.GetBundledRTermPath();
+                        if (!string.IsNullOrEmpty(rTerm))
+                            psi.EnvironmentVariables["RSTUDIO_WHICH_R"] = rTerm;
 
                         string rsData = StudioWorkspaceSync.GetRStudioDataDir();
                         psi.EnvironmentVariables["RSTUDIO_CONFIG_HOME"] = rsData;
                         psi.EnvironmentVariables["RSTUDIO_DATA_HOME"] = rsData;
                     }
-                    else if (kind == StudioScreenKind.Beekeeper)
+                    else if (kind == StudioScreenKind.Beekeeper && IsUnpackedBeekeeperExecutable(exePath))
                     {
                         string bkData = StudioWorkspaceSync.GetBeekeeperDataDir();
                         psi.EnvironmentVariables["PORTABLE_EXECUTABLE_DIR"] = bkData;
@@ -567,6 +618,17 @@ namespace JavaFarmer.Plugin.NativeUI
 
         private static string BuildLaunchArguments(StudioScreenKind kind, string exePath, string saveDir)
         {
+            return BuildLaunchArguments(kind, exePath, saveDir, IsRunningUnderWine(), IsUnpackedBeekeeperExecutable(exePath));
+        }
+
+        public static string BuildLaunchArguments(
+            StudioScreenKind kind,
+            string exePath,
+            string saveDir,
+            bool isWine,
+            bool isUnpackedBeekeeper)
+        {
+            string wineSandboxFlags = isWine ? "--no-sandbox --disable-gpu-sandbox " : "";
             switch (kind)
             {
                 case StudioScreenKind.VSCode:
@@ -574,19 +636,25 @@ namespace JavaFarmer.Plugin.NativeUI
                     string userData = StudioWorkspaceSync.GetVsCodeUserDataDir();
                     string extDir = StudioWorkspaceSync.GetVsCodeExtensionsDir();
                     return string.Format(
-                        "--new-window --disable-workspace-trust --user-data-dir \"{0}\" --extensions-dir \"{1}\" \"{2}\"",
-                        userData, extDir, saveDir);
+                        "{0}--new-window --disable-workspace-trust --user-data-dir \"{1}\" --extensions-dir \"{2}\" \"{3}\"",
+                        wineSandboxFlags, userData, extDir, saveDir);
                 }
                 case StudioScreenKind.RStudio:
                 {
                     string rproj = StudioWorkspaceSync.GetRProjPath();
-                    return File.Exists(rproj) ? "\"" + rproj + "\"" : "\"" + saveDir + "\"";
+                    string target = File.Exists(rproj) ? "\"" + rproj + "\"" : "\"" + saveDir + "\"";
+                    return wineSandboxFlags + target;
                 }
                 case StudioScreenKind.Beekeeper:
                 {
                     string sqlite = StudioWorkspaceSync.GetSqlitePath();
-                    string bkData = StudioWorkspaceSync.GetBeekeeperDataDir();
-                    return string.Format("--user-data-dir=\"{0}\" \"{1}\"", bkData, sqlite);
+                    if (isUnpackedBeekeeper)
+                    {
+                        string bkData = StudioWorkspaceSync.GetBeekeeperDataDir();
+                        return string.Format("{0}--user-data-dir=\"{1}\" \"{2}\"", wineSandboxFlags, bkData, sqlite);
+                    }
+                    // Single-file NSIS portable wrapper: avoid invalid --user-data-dir flags that can stall NSIS extraction
+                    return string.Format("{0}\"{1}\"", wineSandboxFlags, sqlite);
                 }
                 default:
                     return "";
@@ -804,6 +872,7 @@ namespace JavaFarmer.Plugin.NativeUI
             SetLayeredWindowAttributes(s.Hwnd, 0, 255, LWA_ALPHA);
             long ex = StripFrameExStyle(s.OriginalExStyle.ToInt64(), StudioEmbedMode.DockedOverlay);
             SetWindowLongPtrCompat(s.Hwnd, GWL_EXSTYLE, new IntPtr(ex));
+            RedrawWindow(s.Hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
         }
 
         // ------------------------------------------------------------------ Style & Geometry Math (Pure + Testable)
@@ -1137,9 +1206,17 @@ namespace JavaFarmer.Plugin.NativeUI
         [DllImport("user32.dll", EntryPoint = "SetWindowLong")] private static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr")] private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
+        private const uint RDW_INVALIDATE = 0x0001;
+        private const uint RDW_ALLCHILDREN = 0x0080;
+        private const uint RDW_UPDATENOW = 0x0100;
+        private const uint RDW_FRAME = 0x0400;
+
+        [DllImport("user32.dll")] private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr hObject);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string lpModuleName);
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)] private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
 
         private static float GetWindowDpiScale(IntPtr hWnd)
         {

@@ -38,6 +38,7 @@ namespace JavaFarmer.Plugin
         private static ColoredButton autoFormatButton;
         private static ColoredButton studioEmbedButton;
         private static ColoredButton studioSyncButton;
+        private static ColoredButton studioRamBudgetButton;
         private static ColoredButton installStudiosButton;
         private static readonly Dictionary<string, ColoredButton> extensionButtons = new Dictionary<string, ColoredButton>();
         private static string pendingLanguage;
@@ -63,6 +64,7 @@ namespace JavaFarmer.Plugin
             autoFormatButton = null;
             studioEmbedButton = null;
             studioSyncButton = null;
+            studioRamBudgetButton = null;
             installStudiosButton = null;
             extensionButtons.Clear();
             titlePage = Field<GameObject>(m, "titlePage");
@@ -222,8 +224,11 @@ namespace JavaFarmer.Plugin
             studioSyncButton = AddRow(rowPrefab, container, "studio sync interval",
                 "How often live farm.sqlite and CSV/JSON exports refresh automatically while a studio screen is open (3s, 5s, 10s, or Manual).",
                 "live farm.sqlite + CSV/JSON refresh rate while a studio is open", CycleStudioSyncInterval);
+            studioRamBudgetButton = AddRow(rowPrefab, container, "studio ram preload",
+                "Controls how much RAM JavaFarmer can use to preload VS Code, RStudio, R, extensions, and Beekeeper Studio for instant switching: Unlimited (default — loads everything into RAM), 4 GB, 8 GB, 16 GB, 32 GB, or Off. Applies immediately.",
+                "RAM pre-allocation for instant studio switching (Unlimited recommended)", CycleStudioRamBudget);
             installStudiosButton = AddRow(rowPrefab, container, "install studios + tidyverse",
-                "Launches the portable studio installer for VS Code (all 13 language extensions), RStudio Desktop, R + tidyverse, and Beekeeper Studio.",
+                "Launches the portable studio installer for VS Code (all 14 language extensions), RStudio Desktop, R + tidyverse, and Beekeeper Studio.",
                 "install portable VS Code, RStudio + tidyverse & Beekeeper Studio", LaunchStudioInstaller);
             foreach (var ext in ExtensionRegistry.All)
             {
@@ -360,6 +365,18 @@ namespace JavaFarmer.Plugin
             Refresh();
         }
 
+        private static void CycleStudioRamBudget()
+        {
+            int cur = NativeUI.StudioMemoryPreloader.ConfiguredBudgetMB;
+            int next = NativeUI.StudioMemoryPreloader.NextBudgetPresetMB(cur);
+            NativeUI.StudioMemoryPreloader.ConfiguredBudgetMB = next;
+            try { NativeUI.StudioMemoryPreloader.SaveBudgetMB?.Invoke(next); } catch { }
+            NativeUI.StudioMemoryPreloader.RestartAsync(
+                NativeUI.StudioWorkspaceSync.PluginDir,
+                NativeUI.StudioWorkspaceSync.GetActiveSaveDirectory());
+            Refresh();
+        }
+
         private static void LaunchStudioInstaller()
         {
             NativeUI.NativeStudioHost.LaunchStudioInstallerExternal();
@@ -400,6 +417,11 @@ namespace JavaFarmer.Plugin
             {
                 float sec = NativeUI.StudioWorkspaceSync.AutoSyncSeconds;
                 studioSyncButton.Text = sec <= 0f ? "Manual" : ((int)Math.Round(sec)) + "s";
+            }
+            if (studioRamBudgetButton != null)
+            {
+                studioRamBudgetButton.Text = NativeUI.StudioMemoryPreloader.FormatBudgetLabel(
+                    NativeUI.StudioMemoryPreloader.ConfiguredBudgetMB);
             }
             if (installStudiosButton != null) installStudiosButton.Text = "Run Installer";
             foreach (var kv in extensionButtons)

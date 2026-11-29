@@ -131,8 +131,16 @@ class MockStudioServer:
                 elif self.path == "/vscode-broken.zip":
                     self._send(200, make_zip_bytes({"readme.txt": b"missing exe"}), "application/zip")
                 elif self.path.startswith("/vsix/") or self.path.endswith("/vspackage"):
+                    if self.path.endswith("/REditorSupport/r.vsix"):
+                        pkg_json = json.dumps({
+                            "name": "r",
+                            "extensionDependencies": ["REditorSupport.r-syntax", "extra.transitive-dep"],
+                            "extensionPack": "not-a-list",
+                        }).encode("utf-8")
+                    else:
+                        pkg_json = b'{"name":"ext"}'
                     z = make_zip_bytes({
-                        "extension/package.json": b'{"name":"ext"}',
+                        "extension/package.json": pkg_json,
                         "extension/dist/main.js": b"console.log(1);",
                         "extension/../../escape.txt": b"nope",
                         "other/ignored.txt": b"ignore",
@@ -179,7 +187,10 @@ class MockStudioServer:
                         "Version: 2.3.9\n"
                         "Imports: DBI\n\n"
                         "Package: jsonlite\n"
-                        "Version: 1.8.9\n"
+                        "Version: 1.8.9\n\n"
+                        "Package: languageserver\n"
+                        "Version: 0.3.16\n"
+                        "Imports: jsonlite\n"
                     ).encode("utf-8")
                     self._send(200, idx, "text/plain")
                 elif self.path.startswith("/cran/contrib/4.4/") and self.path.endswith(".zip"):
@@ -285,19 +296,22 @@ class BundlerUnitAndE2ETests(unittest.TestCase):
             rc = bundler.main(["--target", str(studios)])
             self.assertEqual(rc, 0)
 
-        # Verify ALL 3 studios + 13 extensions + tidyverse/RSQLite/DBI/jsonlite exist
+        # Verify ALL 3 studios + 14 extensions + 1 transitive dep + tidyverse/RSQLite/DBI/jsonlite/languageserver exist
         self.assertTrue((studios / "vscode" / "Code.exe").exists())
         self.assertFalse((self.tmp / "evil.txt").exists())
         ext_manifest = json.loads((studios / "vscode-extensions" / "extensions.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(ext_manifest), 13)
+        self.assertEqual(len(ext_manifest), 15)
+        ids = {e["identifier"]["id"] for e in ext_manifest}
+        self.assertIn("reditorsupport.r-syntax", ids)
+        self.assertIn("extra.transitive-dep", ids)
         self.assertEqual(ext_manifest[0]["version"], "2.3.4")
         self.assertTrue((studios / "rstudio" / "rstudio.exe").exists())
-        for pkg in ("tidyverse", "dplyr", "ggplot2", "rlang", "DBI", "RSQLite", "jsonlite"):
+        for pkg in ("tidyverse", "dplyr", "ggplot2", "rlang", "DBI", "RSQLite", "jsonlite", "languageserver"):
             self.assertTrue((studios / "r-library" / pkg / "DESCRIPTION").exists(), f"Missing R pkg {pkg}")
         self.assertTrue((studios / "beekeeper" / "Beekeeper Studio.exe").exists())
 
         # Second run should hit all "already present" fast paths + hyphenated extension version extraction!
-        with self._patch_urls():
+        with self._patch_urls(), mock.patch.object(bundler.shutil, "which", return_value=None):
             rc2 = bundler.main(["--target", str(studios)])
             self.assertEqual(rc2, 0)
         ext_manifest2 = json.loads((studios / "vscode-extensions" / "extensions.json").read_text(encoding="utf-8"))
@@ -359,7 +373,13 @@ class BundlerUnitAndE2ETests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bundler.fetch_rstudio(studios)
 
-        # fetch_portable_r_and_tidyverse: Windows subprocess path, innoextract path (with existing tmp + existing r_dir), partial r_lib skip, and pkg download error
+        # read_declared_extension_deps edge cases: missing file & invalid JSON
+        self.assertEqual(bundler.read_declared_extension_deps(studios / "nonexistent.json"), [])
+        bad_json = studios / "bad.json"
+        bad_json.write_text("{broken", encoding="utf-8")
+        self.assertEqual(bundler.read_declared_extension_deps(bad_json), [])
+
+        # fetch_portable_r_and_tidyverse: Windows subprocess path, innoextract path, wine path, partial r_lib skip, and pkg download error
         with self._patch_urls():
             # 1) Windows sys.platform == "win32" branch
             with mock.patch.object(bundler.sys, "platform", "win32"), mock.patch.object(bundler.subprocess, "run") as mrun:
@@ -374,22 +394,78 @@ class BundlerUnitAndE2ETests(unittest.TestCase):
             (studios2 / ".tmp-r-extract").mkdir(parents=True)
 
             def fake_inno(cmd, check=True):
-                out_dir = Path(cmd[3]) / "app" / "bin"
+                out_dir = Path(cmd[3]) / "app" / "bin" / "x64"
                 out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "Rterm.exe").write_bytes(b"MZ_RTERM")
                 (out_dir / "R.exe").write_bytes(b"MZ_R")
 
             with mock.patch.object(bundler.sys, "platform", "linux"), \
-                 mock.patch.object(bundler.shutil, "which", return_value="/usr/bin/innoextract"), \
+                 mock.patch.object(bundler.shutil, "which", side_effect=lambda c: "/usr/bin/innoextract" if c == "innoextract" else None), \
                  mock.patch.object(bundler.subprocess, "run", side_effect=fake_inno):
                 self.mock_srv.fail_r_pkg = False
                 bundler.fetch_portable_r_and_tidyverse(studios2)
-            self.assertTrue((studios2 / "r" / "bin" / "R.exe").exists())
+            self.assertTrue((studios2 / "r" / "bin" / "x64" / "Rterm.exe").exists())
 
-        # fetch_beekeeper fallback .exe and missing .exe error
+            # 3) Linux wine fallback branch
+            wine_r = self.tmp / "wine_r"
+            wine_r.mkdir()
+            fake_r_inst = self.tmp / "R-4.4.3-win.exe"
+            fake_r_inst.write_bytes(b"MZ")
+            with mock.patch.object(bundler.sys, "platform", "linux"), \
+                 mock.patch.object(bundler.shutil, "which", side_effect=lambda c: "/usr/bin/wine" if c == "wine" else None), \
+                 mock.patch.object(bundler.subprocess, "run") as mwine:
+                ok_wine = bundler.unpack_r_windows_installer(fake_r_inst, wine_r, self.tmp)
+                self.assertTrue(ok_wine)
+                self.assertTrue(mwine.called)
+
+        # fetch_beekeeper fallback .exe, 7z unpacking branches, already-unpacked fast path, and missing .exe error
         self.mock_srv.beekeeper_fallback_exe = True
-        with self._patch_urls():
+        with self._patch_urls(), mock.patch.object(bundler.shutil, "which", return_value=None):
             bundler.fetch_beekeeper(studios)
         self.assertTrue((studios / "beekeeper" / "Beekeeper Studio.exe").exists())
+
+        # unpack_beekeeper_portable: stage exists, missing app-64.7z, missing exe, exception, and full success with existing file & dir overwrite
+        bk_dir = studios / "beekeeper"
+        bk_exe = bk_dir / "Beekeeper Studio.exe"
+        (bk_dir / ".tmp-bk-unpack").mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(bundler.shutil, "which", side_effect=lambda c: "/usr/bin/7z" if c == "7z" else None):
+            # Missing app-64.7z
+            with mock.patch.object(bundler.subprocess, "run"):
+                self.assertFalse(bundler.unpack_beekeeper_portable(bk_exe, bk_dir))
+
+            # Has app-64.7z but extracted archive missing Beekeeper Studio.exe
+            def fake_7z_no_exe(cmd, **kwargs):
+                out_dir = Path(cmd[3][2:])
+                if cmd[4].endswith(".exe"):
+                    (out_dir / "$PLUGINSDIR").mkdir(parents=True, exist_ok=True)
+                    (out_dir / "$PLUGINSDIR" / "app-64.7z").write_bytes(b"7z")
+
+            with mock.patch.object(bundler.subprocess, "run", side_effect=fake_7z_no_exe):
+                self.assertFalse(bundler.unpack_beekeeper_portable(bk_exe, bk_dir))
+
+            # Subprocess error returns False
+            with mock.patch.object(bundler.subprocess, "run", side_effect=OSError("7z failed")):
+                self.assertFalse(bundler.unpack_beekeeper_portable(bk_exe, bk_dir))
+
+            # Full success + overwrite existing file & dir + fetch_beekeeper existing-exe unpack + already-unpacked fast path
+            (bk_dir / "resources").mkdir(parents=True, exist_ok=True)
+            (bk_dir / "stale.dll").write_bytes(b"old")
+
+            def fake_7z_ok(cmd, **kwargs):
+                out_dir = Path(cmd[3][2:])
+                if cmd[4].endswith(".exe"):
+                    (out_dir / "$PLUGINSDIR").mkdir(parents=True, exist_ok=True)
+                    (out_dir / "$PLUGINSDIR" / "app-64.7z").write_bytes(b"7z")
+                else:
+                    (out_dir / "resources").mkdir(parents=True, exist_ok=True)
+                    (out_dir / "resources" / "app.asar").write_bytes(b"ASAR")
+                    (out_dir / "stale.dll").write_bytes(b"new")
+                    (out_dir / "Beekeeper Studio.exe").write_bytes(b"MZ_UNPACKED_BK")
+
+            with mock.patch.object(bundler.subprocess, "run", side_effect=fake_7z_ok):
+                bundler.fetch_beekeeper(studios)  # hits existing_exes -> unpack_beekeeper_portable == True
+                self.assertTrue((bk_dir / "resources" / "app.asar").exists())
+                bundler.fetch_beekeeper(studios)  # hits already-unpacked fast path
 
         studios3 = self.tmp / "edge3"
         with mock.patch.object(bundler, "BEEKEEPER_LATEST_API_URL", f"{self.base}/beekeeper/empty"):

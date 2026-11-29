@@ -16,8 +16,8 @@
 [CmdletBinding()]
 param(
     [string]$StudiosDir = "",
-    [int]$MaxBudgetMB = 2560,
-    [int]$ReserveFreeMB = 1536,
+    [int]$MaxBudgetMB = 0,          # 0 = Unlimited (uses all available free RAM minus ReserveFreeMB)
+    [int]$ReserveFreeMB = 512,
     [int]$HoldMappingsSeconds = 0
 )
 
@@ -137,17 +137,18 @@ if (-not ("JavaFarmerWin32Prefetch" -as [type])) {
     Add-Type -TypeDefinition $nativeCode -Language CSharp
 }
 
-# Compute safe RAM budget from free physical memory
+# Compute safe RAM budget from free physical memory (MaxBudgetMB <= 0 means Unlimited)
 $os = Get-CimInstance Win32_OperatingSystem
 $freeMB = [math]::Floor($os.FreePhysicalMemory / 1024)
-$safeBudgetMB = [math]::Min($MaxBudgetMB, [math]::Max(0, $freeMB - $ReserveFreeMB))
+$availAfterReserveMB = [math]::Max(0, $freeMB - $ReserveFreeMB)
+$safeBudgetMB = if ($MaxBudgetMB -le 0) { $availAfterReserveMB } else { [math]::Min($MaxBudgetMB, $availAfterReserveMB) }
 if ($safeBudgetMB -le 0) {
     Write-Warning "Available RAM ($freeMB MB) is below the ${ReserveFreeMB} MB safety reserve. Skipping RAM preload."
     exit 0
 }
 [long]$budgetBytes = [long]$safeBudgetMB * 1024L * 1024L
 
-$coreExtensions = @(".exe", ".dll", ".asar", ".pak", ".bin", ".node", ".dat", ".rdb", ".rdx")
+$coreExtensions = @(".exe", ".dll", ".asar", ".pak", ".bin", ".node", ".dat", ".rdb", ".rdx", ".wasm", ".jar", ".js", ".mjs", ".cjs", ".pyd", ".so", ".css", ".json", ".rds")
 $subdirs = @("vscode", "beekeeper", "rstudio", "r", "r-library", "vscode-extensions")
 $priorityNames = @(
     "code.exe", "rstudio.exe", "rsession.exe", "rsession-utf8.exe",
@@ -162,13 +163,15 @@ foreach ($sub in $subdirs) {
     if (-not (Test-Path $dir)) { continue }
     Get-ChildItem -Path $dir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
         $ext = $_.Extension.ToLowerInvariant()
-        if ($coreExtensions -contains $ext -and $_.Length -gt 0 -and $_.Length -le 536870912) {
+        if ($coreExtensions -contains $ext -and $_.Length -gt 0 -and $_.Length -le 2147483648) {
             $nameLower = $_.Name.ToLowerInvariant()
             $prio = if ($priorityNames -contains $nameLower) { 1000 }
                     elseif ($ext -in @(".asar", ".pak", ".bin")) { 600 }
                     elseif ($ext -eq ".exe") { 550 }
-                    elseif ($ext -in @(".dll", ".node")) { 450 }
-                    else { 300 }
+                    elseif ($ext -in @(".dll", ".node", ".so", ".pyd")) { 450 }
+                    elseif ($ext -in @(".wasm", ".jar")) { 400 }
+                    elseif ($ext -in @(".rdb", ".rdx", ".rds")) { 350 }
+                    else { 220 }
             $candidates.Add([pscustomobject]@{ Path = $_.FullName; Length = $_.Length; Priority = $prio })
         }
     }

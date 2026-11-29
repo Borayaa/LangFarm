@@ -19,8 +19,8 @@ namespace JavaFarmer.Plugin
     {
         public const string Guid = "javafarmer.plugin";
         public const string Name = "JavaFarmer";
-        public const string Version = "0.2.0";
-        public const string BuildStamp = "2026.11.28-instant-logos";
+        public const string Version = "0.2.1";
+        public const string BuildStamp = "2026.11.28-studio-fixes";
         public static string FullVersionLabel => "v" + Version + " (" + BuildStamp + ")";
         public static string InstalledDllTimestamp { get; private set; } = "";
 
@@ -119,6 +119,8 @@ namespace JavaFarmer.Plugin
                     "Close embedded VS Code / RStudio / Beekeeper Studio windows automatically when exiting the game.");
                 var autoSyncSecCfg = Config.Bind("Studios", "AutoSyncSeconds", 5.0f,
                     "How often farm.sqlite and CSV/JSON exports sync while a studio window is open (0 = manual only).");
+                var ramBudgetCfg = Config.Bind("Studios", "RamPreloadBudgetMB", StudioMemoryPreloader.BudgetUnlimitedMB,
+                    "RAM budget in MB for pre-loading VS Code, RStudio, R, extensions, and Beekeeper Studio into memory (-1 = Unlimited, 0 = Off, or explicit MB like 8192 / 16384).");
 
                 StudioWorkspaceSync.ConfiguredVsCodePath = vsCodePathCfg.Value ?? "";
                 StudioWorkspaceSync.ConfiguredRStudioPath = rStudioPathCfg.Value ?? "";
@@ -127,11 +129,13 @@ namespace JavaFarmer.Plugin
                 StudioWorkspaceSync.AutoSyncSeconds = autoSyncSecCfg.Value;
                 StudioWorkspaceSync.SaveEmbedMode = mode => embedModeCfg.Value = mode;
                 StudioWorkspaceSync.SaveAutoSyncSeconds = sec => autoSyncSecCfg.Value = sec;
+                StudioMemoryPreloader.ConfiguredBudgetMB = ramBudgetCfg.Value;
+                StudioMemoryPreloader.SaveBudgetMB = mb => ramBudgetCfg.Value = mb;
 
                 NativeStudioHost.EnsureCreated();
                 NativeStudioHost.ConfigureEmbedMode(embedModeCfg.Value);
                 InfoLanguagePicker.EnsureCreated();
-                Logger.LogInfo("Native Studio HUD " + FullVersionLabel + " ready: VS Code, RStudio + tidyverse, Beekeeper Studio logo buttons + OS RAM pre-loader.");
+                Logger.LogInfo("Native Studio HUD " + FullVersionLabel + " ready: VS Code, RStudio + tidyverse, Beekeeper Studio logo buttons + OS RAM pre-loader (" + StudioMemoryPreloader.FormatBudgetLabel(ramBudgetCfg.Value) + ").");
             }
             catch (Exception e)
             {

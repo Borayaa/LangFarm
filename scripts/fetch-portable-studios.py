@@ -42,6 +42,7 @@ VSCODE_EXTENSIONS = [
     ("vscjava", "vscode-java-pack"),
     ("redhat", "java"),
     ("REditorSupport", "r"),
+    ("REditorSupport", "r-syntax"),
     ("alexcvzz", "vscode-sqlite"),
     ("mtxr", "sqltools"),
     ("mtxr", "sqltools-driver-sqlite"),
@@ -52,7 +53,7 @@ VSCODE_EXTENSIONS = [
     ("dbaeumer", "vscode-eslint"),
 ]
 
-R_ROOT_PACKAGES = ["tidyverse", "DBI", "RSQLite", "jsonlite"]
+R_ROOT_PACKAGES = ["tidyverse", "DBI", "RSQLite", "jsonlite", "languageserver"]
 BASE_R_PACKAGES = {
     "R", "base", "compiler", "datasets", "graphics", "grDevices", "grid",
     "methods", "parallel", "splines", "stats", "stats4", "tcltk", "tools",
@@ -226,28 +227,57 @@ def query_marketplace_vsix(publisher: str, name: str) -> tuple[str, str]:
     return ver, vsix_url
 
 
+def read_declared_extension_deps(pkg_json_path: Path) -> list[tuple[str, str]]:
+    if not pkg_json_path.exists():
+        return []
+    try:
+        meta = json.loads(pkg_json_path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return []
+    deps: list[tuple[str, str]] = []
+    for field in ("extensionDependencies", "extensionPack"):
+        items = meta.get(field)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, str) and "." in item:
+                pub, name = item.split(".", 1)
+                if pub and name:
+                    deps.append((pub.strip(), name.strip()))
+    return deps
+
+
 def fetch_vscode_extensions(studios: Path) -> None:
     ext_dir = studios / "vscode-extensions"
     ext_dir.mkdir(parents=True, exist_ok=True)
     manifest_entries = []
-    total = len(VSCODE_EXTENSIONS)
+    queue: list[tuple[str, str]] = list(VSCODE_EXTENSIONS)
+    seen: set[str] = set()
+    processed = 0
 
-    for idx, (pub, name) in enumerate(VSCODE_EXTENSIONS):
-        pct = 19 + (idx / max(1, total)) * 23
+    while queue:
+        pub, name = queue.pop(0)
+        key = f"{pub.lower()}.{name.lower()}"
+        if key in seen:
+            continue
+        seen.add(key)
+        processed += 1
+        total_est = max(len(VSCODE_EXTENSIONS), processed + len(queue))
+        pct = 19 + ((processed - 1) / max(1, total_est)) * 23
         ext_id = f"{pub}.{name}"
-        existing = list(ext_dir.glob(f"{pub.lower()}.{name.lower()}-*")) + list(ext_dir.glob(f"{pub}.{name}-*"))
+        existing = list(ext_dir.glob(f"{key}-*")) + list(ext_dir.glob(f"{pub}.{name}-*"))
         if existing and (existing[0] / "package.json").exists():
             folder = existing[0]
             ver = extract_extension_version(folder.name, pub, name)
-            emit_progress(pct, f"Extension {idx + 1}/{total} ready: {ext_id}")
+            emit_progress(pct, f"Extension {processed}/{total_est} ready: {ext_id}")
         else:
-            emit_progress(pct, f"Downloading VS Code extension {idx + 1}/{total}: {ext_id}")
+            emit_progress(pct, f"Downloading VS Code extension {processed}/{total_est}: {ext_id}")
             try:
                 ver, url = query_marketplace_vsix(pub, name)
                 raw = http_get_bytes(url, timeout=180)
                 if raw[:2] == b"\x1f\x8b":
                     raw = gzip.decompress(raw)
-                folder = ext_dir / f"{pub.lower()}.{name.lower()}-{ver}"
+                folder = ext_dir / f"{key}-{ver}"
                 if folder.exists():
                     shutil.rmtree(folder)
                 with zipfile.ZipFile(io.BytesIO(raw)) as zf:
@@ -256,8 +286,13 @@ def fetch_vscode_extensions(studios: Path) -> None:
                 print(f"warning: failed to fetch {ext_id}: {exc}", file=sys.stderr)
                 continue
 
+        for dep_pub, dep_name in read_declared_extension_deps(folder / "package.json"):
+            dep_key = f"{dep_pub.lower()}.{dep_name.lower()}"
+            if dep_key not in seen:
+                queue.append((dep_pub, dep_name))
+
         manifest_entries.append({
-            "identifier": {"id": f"{pub.lower()}.{name.lower()}"},
+            "identifier": {"id": key},
             "version": ver,
             "location": {
                 "$mid": 1,
@@ -268,7 +303,7 @@ def fetch_vscode_extensions(studios: Path) -> None:
         })
 
     (ext_dir / "extensions.json").write_text(json.dumps(manifest_entries, indent=2), encoding="utf-8")
-    emit_progress(43, f"Bundled {len(manifest_entries)}/{total} VS Code language extensions")
+    emit_progress(43, f"Bundled {len(manifest_entries)}/{processed} VS Code language extensions")
 
 
 def fetch_rstudio(studios: Path) -> None:
@@ -346,6 +381,46 @@ def resolve_cran_dependency_tree(index: dict[str, dict], roots: list[str] | None
     return needed
 
 
+def unpack_r_windows_installer(r_installer: Path, r_dir: Path, studios: Path) -> bool:
+    if sys.platform == "win32":
+        subprocess.run(
+            [str(r_installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER",
+             "/NOICONS", f"/DIR={r_dir}", '/TASKS=""'],
+            check=True,
+        )
+        return True
+    if shutil.which("innoextract"):
+        extract_tmp = studios / ".tmp-r-extract"
+        if extract_tmp.exists():
+            shutil.rmtree(extract_tmp)
+        extract_tmp.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["innoextract", "-s", "-d", str(extract_tmp), str(r_installer)], check=True)
+        app_dir = extract_tmp / "app"
+        if app_dir.exists():
+            if r_dir.exists():
+                shutil.rmtree(r_dir)
+            shutil.move(str(app_dir), str(r_dir))
+        shutil.rmtree(extract_tmp, ignore_errors=True)
+        return True
+    if shutil.which("wine"):
+        wine_dir = "Z:" + str(r_dir.resolve()).replace("/", "\\")
+        env = dict(os.environ)
+        env["WINEDEBUG"] = "-all"
+        subprocess.run(
+            ["wine", str(r_installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER",
+             "/NOICONS", f"/DIR={wine_dir}", '/TASKS=""'],
+            check=True,
+            env=env,
+        )
+        return True
+    print(
+        "warning: on Linux/macOS install 'innoextract' (e.g. sudo apt install innoextract / sudo pacman -S innoextract) "
+        "or 'wine' to unpack the CRAN R-win.exe installer into studios/r/.",
+        file=sys.stderr,
+    )
+    return False
+
+
 def fetch_portable_r_and_tidyverse(studios: Path) -> None:
     r_dir = studios / "r"
     r_lib = studios / "r-library"
@@ -355,7 +430,7 @@ def fetch_portable_r_and_tidyverse(studios: Path) -> None:
     rm = re.search(r"R-([0-9]+)\.([0-9]+)\.([0-9]+)-win\.exe", cran_html)
     r_major_minor = f"{rm.group(1)}.{rm.group(2)}" if rm else "4.4"
 
-    has_r_exe = (r_dir / "bin" / "x64" / "R.exe").exists() or (r_dir / "bin" / "R.exe").exists()
+    has_r_exe = (r_dir / "bin" / "x64" / "Rterm.exe").exists() or (r_dir / "bin" / "x64" / "R.exe").exists() or (r_dir / "bin" / "R.exe").exists()
     if not has_r_exe and rm:
         r_installer = studios / f".tmp-{rm.group(0)}"
         try:
@@ -367,36 +442,13 @@ def fetch_portable_r_and_tidyverse(studios: Path) -> None:
                 72,
             )
             emit_progress(73, "Unpacking portable R runtime...")
-            if sys.platform == "win32":
-                subprocess.run(
-                    [str(r_installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER",
-                     "/NOICONS", f"/DIR={r_dir}", '/TASKS=""'],
-                    check=True,
-                )
-            elif shutil.which("innoextract"):
-                extract_tmp = studios / ".tmp-r-extract"
-                if extract_tmp.exists():
-                    shutil.rmtree(extract_tmp)
-                extract_tmp.mkdir(parents=True, exist_ok=True)
-                subprocess.run(["innoextract", "-s", "-d", str(extract_tmp), str(r_installer)], check=True)
-                app_dir = extract_tmp / "app"
-                if app_dir.exists():
-                    if r_dir.exists():
-                        shutil.rmtree(r_dir)
-                    shutil.move(str(app_dir), str(r_dir))
-                shutil.rmtree(extract_tmp, ignore_errors=True)
-            else:
-                print(
-                    "warning: on Linux/macOS install 'innoextract' (or run scripts/build-offline-exe.ps1 on Windows) "
-                    "to unpack the CRAN R-win.exe installer into studios/r/.",
-                    file=sys.stderr,
-                )
+            unpack_r_windows_installer(r_installer, r_dir, studios)
         finally:
             if r_installer.exists():
                 r_installer.unlink()
 
-    if (r_lib / "tidyverse").exists() and (r_lib / "RSQLite").exists():
-        emit_progress(86, "Offline R tidyverse + DBI + RSQLite + jsonlite library already present")
+    if (r_lib / "tidyverse").exists() and (r_lib / "RSQLite").exists() and (r_lib / "languageserver").exists():
+        emit_progress(86, "Offline R tidyverse + DBI + RSQLite + jsonlite + languageserver library already present")
         return
 
     contrib_base = f"{CRAN_CONTRIB_ROOT_URL.rstrip('/')}/{r_major_minor}"
@@ -420,10 +472,51 @@ def fetch_portable_r_and_tidyverse(studios: Path) -> None:
             print(f"warning: failed to download R package {pkg}: {exc}", file=sys.stderr)
 
 
+def unpack_beekeeper_portable(exe_path: Path, bk_dir: Path) -> bool:
+    seven_z = shutil.which("7z") or shutil.which("7zz")
+    if not seven_z:
+        return False
+    stage = bk_dir / ".tmp-bk-unpack"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run([seven_z, "x", "-y", f"-o{stage}", str(exe_path)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        app_archive = stage / "$PLUGINSDIR" / "app-64.7z"
+        if not app_archive.exists():
+            return False
+        unpacked = stage / "app"
+        unpacked.mkdir(parents=True, exist_ok=True)
+        subprocess.run([seven_z, "x", "-y", f"-o{unpacked}", str(app_archive)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not (unpacked / "Beekeeper Studio.exe").exists():
+            return False
+        exe_path.unlink()
+        for child in list(unpacked.iterdir()):
+            dst = bk_dir / child.name
+            if dst.exists():
+                if dst.is_dir():
+                    shutil.rmtree(dst)
+                else:
+                    dst.unlink()
+            shutil.move(str(child), str(dst))
+        return True
+    except Exception:
+        return False
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def fetch_beekeeper(studios: Path) -> None:
     bk_dir = studios / "beekeeper"
     bk_dir.mkdir(parents=True, exist_ok=True)
-    if any(bk_dir.glob("*.exe")):
+    if (bk_dir / "Beekeeper Studio.exe").exists() and (bk_dir / "resources" / "app.asar").exists():
+        emit_progress(98, "Unpacked Beekeeper Studio already present")
+        return
+    existing_exes = list(bk_dir.glob("*.exe"))
+    if existing_exes:
+        if unpack_beekeeper_portable(existing_exes[0], bk_dir):
+            emit_progress(98, "Unpacked existing Beekeeper Studio portable executable for instant boot")
+            return
         emit_progress(98, "Portable Beekeeper Studio already present")
         return
     emit_progress(88, "Resolving latest Beekeeper Studio portable Windows release...")
@@ -435,7 +528,9 @@ def fetch_beekeeper(studios: Path) -> None:
     if chosen is None:
         raise RuntimeError("Could not find portable Windows .exe in latest Beekeeper Studio release")
     target = bk_dir / "Beekeeper Studio.exe"
-    download_file(chosen["browser_download_url"], target, "Downloading Beekeeper Studio", 89, 98)
+    download_file(chosen["browser_download_url"], target, "Downloading Beekeeper Studio", 89, 96)
+    emit_progress(97, "Unpacking Beekeeper Studio for instant launch...")
+    unpack_beekeeper_portable(target, bk_dir)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -453,7 +548,7 @@ def main(argv: list[str] | None = None) -> int:
     fetch_portable_r_and_tidyverse(studios)
     fetch_beekeeper(studios)
 
-    emit_progress(100, "All portable studios (VS Code + 13 ext, RStudio + R + tidyverse, Beekeeper) are ready!")
+    emit_progress(100, "All portable studios (VS Code + 14 ext, RStudio + R + tidyverse, Beekeeper) are ready!")
     return 0
 
 

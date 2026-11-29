@@ -55,7 +55,10 @@ test('collectWorkspaceSummary inspects real repo and synthetic empty/nested dirs
   assert.ok(real.languages.includes('r'));
   assert.ok(real.languages.includes('sql'));
   assert.ok(!real.languages.includes('extensions'));
-  assert.equal(real.vscodeExtensions.length, 13);
+  assert.equal(real.modVersion, '0.2.1');
+  assert.equal(real.vscodeExtensions.length, 14);
+  assert.ok(real.vscodeExtensions.includes('REditorSupport.r-syntax'));
+  assert.ok(real.tidyversePackages.includes('languageserver'));
   assert.equal(real.sqliteTables.length, 19);
   assert.equal(real.nativeButtons.length, 5);
   assert.equal(real.nativeButtons[0].logo, 'vscode');
@@ -163,7 +166,7 @@ test('handleRequest covers all routes, HTTP methods, defaults, and security head
   const resApi = makeMockRes();
   handleRequest({ method: 'GET', url: '/api/status?fmt=json' }, resApi);
   assert.equal(resApi.statusCode, 200);
-  assert.equal(JSON.parse(resApi.body).vscodeExtensions.length, 13);
+  assert.equal(JSON.parse(resApi.body).vscodeExtensions.length, 14);
 
   const resHeadApi = makeMockRes();
   handleRequest({ method: 'HEAD', url: '/api/status' }, resHeadApi);
