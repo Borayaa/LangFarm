@@ -734,6 +734,7 @@ namespace JavaFarmer.Plugin.NativeUI
                         string rsData = StudioWorkspaceSync.GetRStudioDataDir();
                         psi.EnvironmentVariables["RSTUDIO_CONFIG_HOME"] = rsData;
                         psi.EnvironmentVariables["RSTUDIO_DATA_HOME"] = rsData;
+                        psi.EnvironmentVariables["RSTUDIO_DISABLE_CHECK_FOR_UPDATES"] = "1";
                     }
                     else if (kind == StudioScreenKind.Beekeeper && IsUnpackedBeekeeperExecutable(exePath))
                     {
@@ -783,8 +784,11 @@ namespace JavaFarmer.Plugin.NativeUI
                 {
                     string userData = StudioWorkspaceSync.GetVsCodeUserDataDir();
                     string extDir = StudioWorkspaceSync.GetVsCodeExtensionsDir();
+                    // Disable vscjava.vscode-java-debug & java-test (keep redhat.java IntelliSense!)
+                    // so clicking VS Code's top-right Play button never spawns a broken OpenJDK JVM
+                    // ("Could not find or load main class main") and always runs in The Farmer Was Replaced.
                     return string.Format(
-                        "{0}{1}--new-window --disable-workspace-trust --user-data-dir \"{2}\" --extensions-dir \"{3}\" \"{4}\"",
+                        "{0}{1}--new-window --disable-workspace-trust --disable-extension vscjava.vscode-java-debug --disable-extension vscjava.vscode-java-test --user-data-dir \"{2}\" --extensions-dir \"{3}\" \"{4}\"",
                         wineSandboxFlags, softwareGpuFlags, userData, extDir, saveDir);
                 }
                 case StudioScreenKind.RStudio:

@@ -483,6 +483,8 @@ namespace JavaFarmer.Plugin.NativeUI
                 ("java.diagnostic.filter", "[\"**/*.java\"]", true),
                 ("java.debug.settings.enableRunDebugCodeLens", "false", true),
                 ("java.debug.settings.console", "\"internalConsole\"", true),
+                ("debug.openDebug", "\"neverOpen\"", true),
+                ("debug.internalConsoleOptions", "\"neverOpen\"", true),
                 ("csharp.suppressDotnetInstallWarning", "true", true),
                 ("csharp.suppressDotnetRestoreNotification", "true", true),
                 ("dotnetAcquisitionExtension.enableTelemetry", "false", true),
@@ -728,7 +730,8 @@ namespace JavaFarmer.Plugin.NativeUI
     ""onCommand:javafarmer.stepFarm"",
     ""onCommand:javafarmer.openFarmPanel"",
     ""onDebugInitialConfigurations"",
-    ""onDebugResolve:javafarmer""
+    ""onDebugResolve:javafarmer"",
+    ""onDebugResolve:java""
   ],
   ""main"": ""./extension.js"",
   ""contributes"": {
@@ -802,17 +805,17 @@ namespace JavaFarmer.Plugin.NativeUI
         {
           ""command"": ""javafarmer.runInFarm"",
           ""when"": ""editorLangId =~ /^(java|python|r|c|cpp|csharp|rust|zig|javascript|sql)$/"",
-          ""group"": ""1_run@1""
+          ""group"": ""1_run@0""
         },
         {
           ""command"": ""javafarmer.stepFarm"",
           ""when"": ""editorLangId =~ /^(java|python|r|c|cpp|csharp|rust|zig|javascript)$/"",
-          ""group"": ""1_run@2""
+          ""group"": ""1_run@1""
         },
         {
           ""command"": ""javafarmer.stopFarm"",
           ""when"": ""editorLangId =~ /^(java|python|r|c|cpp|csharp|rust|zig|javascript)$/"",
-          ""group"": ""1_run@3""
+          ""group"": ""1_run@2""
         }
       ]
     },
@@ -1601,6 +1604,16 @@ function activate(context) {
     }
   });
 
+  // Fallback safeguard: if any legacy "type": "java" run/debug is triggered, redirect it to The Farmer Was Replaced
+  // instead of letting OpenJDK fail with ClassNotFoundException in Debug Console.
+  const javaDebugRedirect = vscode.debug.registerDebugConfigurationProvider('java', {
+    resolveDebugConfiguration(_folder, config) {
+      const target = config && (config.program || config.mainClass) ? String(config.program || config.mainClass) : '';
+      runInFarm(target.includes('${') ? '' : target);
+      return undefined;
+    }
+  });
+
   const codeLensProvider = vscode.languages.registerCodeLensProvider(selector, {
     provideCodeLenses(document) {
       let targetLine = 0;
@@ -1695,7 +1708,7 @@ function activate(context) {
 
   context.subscriptions.push(
     viewReg, cmdRun, cmdStep, cmdStop, cmdOpen,
-    debugConfigProvider, debugAdapterFactory, codeLensProvider,
+    debugConfigProvider, debugAdapterFactory, javaDebugRedirect, codeLensProvider,
     completionProvider, hoverProvider, sigProvider, diagCollection, watcher
   );
 }
@@ -2166,20 +2179,53 @@ pub fn numItems(_: anytype) i32 { return 0; }
                 File.WriteAllText(path, content, new UTF8Encoding(false));
         }
 
+        public static string MergeRStudioPrefsJson(string existingJson)
+        {
+            var required = new List<(string Key, string ValueLiteral, bool ForceUpdate)>
+            {
+                ("check_for_updates", "false", true),
+                ("restore_last_project", "false", false),
+                ("save_workspace", "\"never\"", false),
+                ("load_workspace", "false", false),
+            };
+            return MergeFlatJsonSettings(existingJson, required);
+        }
+
+        private static void WriteRStudioPrefsFile(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return;
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string prefsPath = Path.Combine(dir, "rstudio-prefs.json");
+                string existing = File.Exists(prefsPath) ? File.ReadAllText(prefsPath) : "";
+                string merged = MergeRStudioPrefsJson(existing);
+                if (!string.Equals(existing, merged, StringComparison.Ordinal))
+                    File.WriteAllText(prefsPath, merged, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
         public static void EnsureRStudioDesktopIni()
         {
             string rBinDir = GetBundledRBinDir();
-            if (string.IsNullOrWhiteSpace(rBinDir)) return;
+            var ini = new StringBuilder();
+            ini.AppendLine("[General]");
+            if (!string.IsNullOrWhiteSpace(rBinDir))
+                ini.Append("RBinDir=").AppendLine(rBinDir.Replace('\\', '/'));
+            ini.AppendLine("check_for_updates=false");
+            string content = ini.ToString();
 
-            string forwardBinDir = rBinDir.Replace('\\', '/');
-            string content = "[General]\nRBinDir=" + forwardBinDir + "\n";
-
+            string portableDir = GetRStudioDataDir();
             try
             {
-                string portableIni = Path.Combine(GetRStudioDataDir(), "desktop.ini");
-                File.WriteAllText(portableIni, content, new UTF8Encoding(false));
+                Directory.CreateDirectory(portableDir);
+                string portableIni = Path.Combine(portableDir, "desktop.ini");
+                if (!File.Exists(portableIni) || !string.Equals(File.ReadAllText(portableIni), content, StringComparison.Ordinal))
+                    File.WriteAllText(portableIni, content, new UTF8Encoding(false));
             }
             catch { }
+            WriteRStudioPrefsFile(portableDir);
 
             try
             {
@@ -2188,7 +2234,10 @@ pub fn numItems(_: anytype) i32 { return 0; }
                 {
                     string rsAppDataDir = Path.Combine(appData, "RStudio");
                     Directory.CreateDirectory(rsAppDataDir);
-                    File.WriteAllText(Path.Combine(rsAppDataDir, "desktop.ini"), content, new UTF8Encoding(false));
+                    string appIni = Path.Combine(rsAppDataDir, "desktop.ini");
+                    if (!File.Exists(appIni) || !string.Equals(File.ReadAllText(appIni), content, StringComparison.Ordinal))
+                        File.WriteAllText(appIni, content, new UTF8Encoding(false));
+                    WriteRStudioPrefsFile(rsAppDataDir);
                 }
             }
             catch { }

@@ -164,7 +164,13 @@ namespace JavaFarmer.Plugin
         /// take these names. Other helper files (Cargo.toml, package.json, CMakeLists.txt, build.zig.zon) have no code
         /// extension or more than one dot, so they are ignored anyway.
         /// </summary>
-        public static readonly HashSet<string> ToolFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "build.zig", "build.rs" };
+        public static readonly HashSet<string> ToolFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "build.zig",
+            "build.rs",
+            "farm_queries.sql",
+            "farm_schema.sql"
+        };
 
         /// <summary>A file the game should load as a code window: known extension, not __builtins__.py, not a stub file, not a build file (build.zig, build.rs).</summary>
         public static bool IsCodeFile(string path)

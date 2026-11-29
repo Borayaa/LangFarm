@@ -71,6 +71,8 @@ namespace JavaFarmer.Compiler
         /// <summary>
         /// Lowers a .sql script into IR that invokes the sql_exec(script) builtin registered by
         /// LanguageMasteryExtension / FarmSqliteEngine and refreshes the Cloudflare D1 Studio window.
+        /// Flattens comments and newlines into a single-line SQL string because the game's Python
+        /// tokenizer forbids raw line breaks inside string literals.
         /// </summary>
         protected override IrModule Frontend(string source, CompileOptions options, List<Diagnostic> errors)
         {
@@ -80,9 +82,102 @@ namespace JavaFarmer.Compiler
             string moduleName = string.IsNullOrEmpty(options?.FileName) ? "query" : options.FileName;
             var mod = new IrModule { Name = moduleName, SourceLanguage = Id };
 
-            var call = IrCall.ToBuiltin("sql_exec", IrLiteral.OfString(source));
+            string flatSql = FlattenSqlForSingleLine(source);
+            var call = IrCall.ToBuiltin("sql_exec", IrLiteral.OfString(flatSql));
             mod.Items.Add(new IrExprStmt(call));
             return mod;
+        }
+
+        /// <summary>
+        /// Strips SQL line/block comments outside string literals and collapses line breaks into spaces
+        /// so the emitted sql_exec("...") call contains no raw '\r' or '\n' characters.
+        /// </summary>
+        public static string FlattenSqlForSingleLine(string source)
+        {
+            if (string.IsNullOrEmpty(source)) return "";
+            var sb = new StringBuilder(source.Length);
+            bool inSingle = false;
+            bool lastWasSpace = true;
+
+            for (int i = 0; i < source.Length; i++)
+            {
+                char ch = source[i];
+                if (inSingle)
+                {
+                    if (ch == '\'')
+                    {
+                        sb.Append('\'');
+                        if (i + 1 < source.Length && source[i + 1] == '\'')
+                        {
+                            sb.Append('\'');
+                            i++;
+                        }
+                        else
+                        {
+                            inSingle = false;
+                        }
+                    }
+                    else if (ch == '\r' || ch == '\n')
+                    {
+                        sb.Append(' ');
+                    }
+                    else
+                    {
+                        sb.Append(ch);
+                    }
+                    lastWasSpace = false;
+                    continue;
+                }
+
+                // Line comment: -- ... \n
+                if (ch == '-' && i + 1 < source.Length && source[i + 1] == '-')
+                {
+                    while (i < source.Length && source[i] != '\n') i++;
+                    if (!lastWasSpace && sb.Length > 0)
+                    {
+                        sb.Append(' ');
+                        lastWasSpace = true;
+                    }
+                    continue;
+                }
+
+                // Block comment: /* ... */
+                if (ch == '/' && i + 1 < source.Length && source[i + 1] == '*')
+                {
+                    i += 2;
+                    while (i + 1 < source.Length && !(source[i] == '*' && source[i + 1] == '/')) i++;
+                    i = Math.Min(source.Length - 1, i + 1);
+                    if (!lastWasSpace && sb.Length > 0)
+                    {
+                        sb.Append(' ');
+                        lastWasSpace = true;
+                    }
+                    continue;
+                }
+
+                if (ch == '\'')
+                {
+                    inSingle = true;
+                    sb.Append('\'');
+                    lastWasSpace = false;
+                    continue;
+                }
+
+                if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ')
+                {
+                    if (!lastWasSpace && sb.Length > 0)
+                    {
+                        sb.Append(' ');
+                        lastWasSpace = true;
+                    }
+                    continue;
+                }
+
+                sb.Append(ch);
+                lastWasSpace = false;
+            }
+
+            return sb.ToString().Trim();
         }
 
         protected override string PrintImpl(IrModule module, PrintOptions options)

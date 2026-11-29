@@ -294,9 +294,16 @@ namespace JavaFarmer.Plugin.Tests
             Assert.Contains("\"terminal.integrated.defaultProfile.windows\": \"Command Prompt\"", userWithRAndPy);
             Assert.Contains("\"java.diagnostic.filter\": [\"**/*.java\"]", userWithRAndPy);
             Assert.Contains("\"java.debug.settings.enableRunDebugCodeLens\": false", userWithRAndPy);
+            Assert.Contains("\"debug.openDebug\": \"neverOpen\"", userWithRAndPy);
+            Assert.Contains("\"debug.internalConsoleOptions\": \"neverOpen\"", userWithRAndPy);
             Assert.Contains("\"csharp.suppressDotnetInstallWarning\": true", userWithRAndPy);
             Assert.Contains("\"dotnetAcquisitionExtension.suppressNotifications\": true", userWithRAndPy);
             Assert.Equal(userWithRAndPy, StudioWorkspaceSync.MergeVsCodeUserSettingsJson(userWithRAndPy, @"C:\studios\r\bin\x64\R.exe", true, @"C:\studios\python\python.exe"));
+
+            string rPrefs = StudioWorkspaceSync.MergeRStudioPrefsJson("{\"check_for_updates\": true, \"editor_theme\": \"Tomorrow Night\"}");
+            Assert.Contains("\"check_for_updates\": false", rPrefs);
+            Assert.Contains("\"editor_theme\": \"Tomorrow Night\"", rPrefs);
+            Assert.Equal(rPrefs, StudioWorkspaceSync.MergeRStudioPrefsJson(rPrefs));
 
             string upgradedWs = StudioWorkspaceSync.MergeVsCodeWorkspaceSettingsJson(dirtyWorkspace);
             Assert.Contains("\"files.eol\": \"\\n\"", upgradedWs);
@@ -324,12 +331,14 @@ namespace JavaFarmer.Plugin.Tests
                 Assert.Contains("javafarmer.farmTerminalView", pkgJson);
                 Assert.Contains("\"editor/title/run\"", pkgJson);
                 Assert.Contains("\"ctrl+alt+r\"", pkgJson);
+                Assert.Contains("\"onDebugResolve:java\"", pkgJson);
                 Assert.Contains("\"type\": \"javafarmer\"", pkgJson);
                 string extJs = File.ReadAllText(Path.Combine(extDir, "extension.js"));
                 Assert.Contains("harvest", extJs);
                 Assert.Contains("diagnostics.json", extJs);
                 Assert.Contains("FarmTerminalViewProvider", extJs);
                 Assert.Contains("FarmDebugAdapter", extJs);
+                Assert.Contains("registerDebugConfigurationProvider('java'", extJs);
                 Assert.Contains("toggleMaximizedPanel", extJs);
                 Assert.Contains("type: 'ready'", extJs);
                 string manifest = File.ReadAllText(Path.Combine(tempExtRoot, "extensions.json"));
@@ -364,6 +373,16 @@ namespace JavaFarmer.Plugin.Tests
             Assert.Equal(typeof(string), OfflineNetworkGuard.FindTypeSilent("System.String"));
             Assert.Null(OfflineNetworkGuard.FindTypeSilent("JavaFarmer.DefinitelyMissing.TypeName"));
 
+            Assert.False(FileLanguages.IsCodeFile("C:/Saves/Save0/farm_queries.sql"));
+            Assert.False(FileLanguages.IsCodeFile("farm_schema.sql"));
+            Assert.True(FileLanguages.IsCodeFile("my_analytics.sql"));
+
+            string flatSql = JavaFarmer.Compiler.SqlLanguage.FlattenSqlForSingleLine(
+                "-- header comment\nSELECT name, 'a -- b'\nFROM sqlite_master /* block */\nWHERE type = 'table';\n");
+            Assert.DoesNotContain("\n", flatSql);
+            Assert.DoesNotContain("\r", flatSql);
+            Assert.Contains("SELECT name, 'a -- b' FROM sqlite_master WHERE type = 'table';", flatSql);
+
             string bkWineNsis = Win32StudioEmbedder.BuildLaunchArguments(StudioScreenKind.Beekeeper, "Beekeeper Studio.exe", "/save", isWine: true, isUnpackedBeekeeper: false);
             Assert.Contains("--no-sandbox", bkWineNsis);
             Assert.Contains("--disable-gpu", bkWineNsis);
@@ -377,6 +396,7 @@ namespace JavaFarmer.Plugin.Tests
 
             string bkRetryGpu = Win32StudioEmbedder.BuildLaunchArguments(StudioScreenKind.VSCode, "Code.exe", "/save", isWine: false, isUnpackedBeekeeper: true, forceSoftwareGpu: true);
             Assert.Contains("--disable-gpu --disable-gpu-compositing", bkRetryGpu);
+            Assert.Contains("--disable-extension vscjava.vscode-java-debug", bkRetryGpu);
 
             Assert.False(Win32StudioEmbedder.ShouldUseLayeredCloak(isWine: true));
             Assert.True(Win32StudioEmbedder.ShouldUseLayeredCloak(isWine: false));
