@@ -662,8 +662,10 @@ namespace JavaFarmer.Plugin.NativeUI
 
                 if (kind == StudioScreenKind.VSCode)
                 {
-                    StudioWorkspaceSync.EnsureVsCodeUserSettings(StudioWorkspaceSync.GetVsCodeUserDataDir());
-                    StudioWorkspaceSync.EnsureJavaFarmerVsCodeExtension(StudioWorkspaceSync.GetVsCodeExtensionsDir());
+                    LiveFarmBridgeServer.EnsureStarted();
+                    LiveFarmBridgeServer.WriteConnectionFile(saveDir);
+                    StudioWorkspaceSync.EnsureVsCodeWorkspaceFiles(saveDir);
+                    StudioWorkspaceSync.EnsureLanguageIntelliSenseStubs(saveDir);
                 }
 
                 if (!useShell)

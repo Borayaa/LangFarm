@@ -487,8 +487,8 @@ namespace JavaFarmer.Plugin.NativeUI
                     return false;
                 }
 
-                ms.StepByStepMode = true;
                 ms.StartMainExecution(target, syntaxTree);
+                ms.StepByStepMode = true;
                 status = "Started step-by-step execution on " + fullFileName + ".";
                 AppendBridgeEvent("step", status);
                 return true;

@@ -187,14 +187,28 @@ namespace JavaFarmer.Plugin
                 }
                 catch { }
 
+                string backupFilePath = Path.Combine(backupPath, f.FileName);
                 if (!skipSaveRewrite)
                 {
-                    writeSafely(new FileInfo(Path.Combine(backupPath, f.FileName)), new FileInfo(saveFilePath), text);
+                    writeSafely(new FileInfo(backupFilePath), new FileInfo(saveFilePath), text);
                     try
                     {
                         lastGameWriteUtcByPath[saveFilePath] = File.Exists(saveFilePath)
                             ? File.GetLastWriteTimeUtc(saveFilePath)
                             : DateTime.UtcNow;
+                    }
+                    catch { }
+                }
+                else
+                {
+                    // Preserve backup completeness without touching saveFilePath (keeps VS Code mtime clean)
+                    try
+                    {
+                        if (!string.IsNullOrEmpty(backupPath) && Directory.Exists(backupPath) && !File.Exists(backupFilePath))
+                        {
+                            string backupText = File.Exists(saveFilePath) ? File.ReadAllText(saveFilePath) : text;
+                            File.WriteAllText(backupFilePath, backupText);
+                        }
                     }
                     catch { }
                 }

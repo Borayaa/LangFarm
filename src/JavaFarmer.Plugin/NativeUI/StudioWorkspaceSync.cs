@@ -672,6 +672,8 @@ namespace JavaFarmer.Plugin.NativeUI
                 if (File.Exists(manifestPath))
                 {
                     string raw = File.ReadAllText(manifestPath);
+                    string uriPath = "/" + Path.GetFullPath(extFolder).Replace('\\', '/').TrimStart('/');
+                    string escapedUriPath = uriPath.Replace("\\", "\\\\").Replace("\"", "\\\"");
                     if (raw.IndexOf("javafarmer.javafarmer-lsp", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         string upgraded = System.Text.RegularExpressions.Regex.Replace(
@@ -694,7 +696,7 @@ namespace JavaFarmer.Plugin.NativeUI
                                 "  {\n" +
                                 "    \"identifier\": { \"id\": \"javafarmer.javafarmer-lsp\" },\n" +
                                 "    \"version\": \"" + version + "\",\n" +
-                                "    \"location\": { \"$mid\": 1, \"path\": \"" + folderName + "\", \"scheme\": \"file\" },\n" +
+                                "    \"location\": { \"$mid\": 1, \"path\": \"" + escapedUriPath + "\", \"scheme\": \"file\" },\n" +
                                 "    \"relativeLocation\": \"" + folderName + "\"\n" +
                                 "  }\n";
                             string prefix = raw.Substring(0, closeIdx).TrimEnd();
@@ -795,8 +797,36 @@ namespace JavaFarmer.Plugin.NativeUI
           ""command"": ""javafarmer.openFarmPanel"",
           ""group"": ""navigation@4""
         }
+      ],
+      ""editor/title/run"": [
+        {
+          ""command"": ""javafarmer.runInFarm"",
+          ""when"": ""editorLangId =~ /^(java|python|r|c|cpp|csharp|rust|zig|javascript|sql)$/"",
+          ""group"": ""1_run@1""
+        },
+        {
+          ""command"": ""javafarmer.stepFarm"",
+          ""when"": ""editorLangId =~ /^(java|python|r|c|cpp|csharp|rust|zig|javascript)$/"",
+          ""group"": ""1_run@2""
+        },
+        {
+          ""command"": ""javafarmer.stopFarm"",
+          ""when"": ""editorLangId =~ /^(java|python|r|c|cpp|csharp|rust|zig|javascript)$/"",
+          ""group"": ""1_run@3""
+        }
       ]
     },
+    ""keybindings"": [
+      {
+        ""command"": ""javafarmer.runInFarm"",
+        ""key"": ""ctrl+alt+r"",
+        ""when"": ""editorTextFocus""
+      },
+      {
+        ""command"": ""javafarmer.stopFarm"",
+        ""key"": ""ctrl+alt+s""
+      }
+    ],
     ""debuggers"": [
       {
         ""type"": ""javafarmer"",
@@ -1006,6 +1036,8 @@ function syncModDiagnostics(collection) {
 class FarmTerminalViewProvider {
   constructor() {
     this._view = null;
+    this._webviewReady = false;
+    this._pendingMessages = [];
     this._frameTimer = null;
     this._stateTimer = null;
     this._frameBusy = false;
@@ -1017,11 +1049,23 @@ class FarmTerminalViewProvider {
 
   resolveWebviewView(webviewView) {
     this._view = webviewView;
+    this._webviewReady = false;
     webviewView.webview.options = { enableScripts: true };
     webviewView.webview.html = this._buildHtml(webviewView.webview);
 
     webviewView.webview.onDidReceiveMessage(async (msg) => {
       if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'ready') {
+        this._webviewReady = true;
+        this._flushPending();
+        this._pollStateOnce();
+        this._pollFrameOnce();
+        return;
+      }
+      if (msg.type === 'toggleMaximize') {
+        try { await vscode.commands.executeCommand('workbench.action.toggleMaximizedPanel'); } catch (_) {}
+        return;
+      }
       if (msg.type === 'viewportSize') {
         const w = Math.max(320, Math.min(960, Math.round(Number(msg.width) || 640)));
         const h = Math.max(180, Math.min(540, Math.round(Number(msg.height) || 360)));
@@ -1045,15 +1089,31 @@ class FarmTerminalViewProvider {
 
     webviewView.onDidDispose(() => {
       this._stopPolling();
+      this._webviewReady = false;
       this._view = null;
     });
 
     if (webviewView.visible) this._startPolling();
   }
 
+  _postOrQueue(payload) {
+    if (this._view && this._webviewReady) {
+      this._view.webview.postMessage(payload);
+    } else {
+      this._pendingMessages.push(payload);
+      if (this._pendingMessages.length > 40) this._pendingMessages.shift();
+    }
+  }
+
+  _flushPending() {
+    if (!this._view || !this._webviewReady) return;
+    while (this._pendingMessages.length > 0) {
+      this._view.webview.postMessage(this._pendingMessages.shift());
+    }
+  }
+
   postTerminalLine(kind, text) {
-    if (!this._view) return;
-    this._view.webview.postMessage({ type: 'log', kind: kind || 'info', text: String(text || '') });
+    this._postOrQueue({ type: 'log', kind: kind || 'info', text: String(text || '') });
   }
 
   async _handleAction(action, fileArg, sqlArg) {
@@ -1247,6 +1307,7 @@ class FarmTerminalViewProvider {
     <button id=""btnStep"" class=""btn"" title=""Step execution"">&#9655; Step</button>
     <button id=""btnStop"" class=""btn danger"" title=""Stop drone"">&#9632; Stop</button>
     <button id=""btnFocus"" class=""btn"" title=""Return to full The Farmer Was Replaced window"">Full Game</button>
+    <button id=""btnExpand"" class=""btn"" title=""Expand or restore panel height (like VS Code Terminal)"">&#8597; Expand</button>
     <button id=""btnLayout"" class=""btn"" title=""Toggle side-by-side / stacked layout"">Layout</button>
     <button id=""btnClear"" class=""btn"" title=""Clear terminal output"">Clear</button>
     <span id=""statusText"" class=""meta"">Connecting to farm...</span>
@@ -1303,6 +1364,7 @@ class FarmTerminalViewProvider {
   document.getElementById('btnStep').addEventListener('click', () => vscode.postMessage({ type: 'action', action: 'step' }));
   document.getElementById('btnStop').addEventListener('click', () => vscode.postMessage({ type: 'action', action: 'stop' }));
   document.getElementById('btnFocus').addEventListener('click', () => vscode.postMessage({ type: 'action', action: 'focus_game' }));
+  document.getElementById('btnExpand').addEventListener('click', () => vscode.postMessage({ type: 'toggleMaximize' }));
   document.getElementById('btnClear').addEventListener('click', () => {
     termLog.textContent = '';
     lastGameOutput = '';
@@ -1421,6 +1483,8 @@ class FarmTerminalViewProvider {
       }
     }
   });
+
+  vscode.postMessage({ type: 'ready' });
 })();
 </script>
 </body>
@@ -1642,7 +1706,7 @@ module.exports = { activate, deactivate };
 ";
         }
 
-        private static void EnsureVsCodeWorkspaceFiles(string saveDir)
+        public static void EnsureVsCodeWorkspaceFiles(string saveDir)
         {
             EnsureVsCodeUserSettings(GetVsCodeUserDataDir());
             EnsureJavaFarmerVsCodeExtension(GetVsCodeExtensionsDir());
@@ -1838,7 +1902,7 @@ module.exports = { activate, deactivate };
         }
 
         /// <summary>Generates VS Code IntelliSense stub files for all 10 mod languages inside .javafarmer/stubs/.</summary>
-        private static void EnsureLanguageIntelliSenseStubs(string saveDir)
+        public static void EnsureLanguageIntelliSenseStubs(string saveDir)
         {
             string stubsDir = Path.Combine(saveDir, ".javafarmer", "stubs");
             Directory.CreateDirectory(stubsDir);

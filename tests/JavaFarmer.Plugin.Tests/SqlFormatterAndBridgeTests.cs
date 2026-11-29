@@ -322,14 +322,19 @@ namespace JavaFarmer.Plugin.Tests
                 string pkgJson = File.ReadAllText(Path.Combine(extDir, "package.json"));
                 Assert.Contains("javafarmer-panel", pkgJson);
                 Assert.Contains("javafarmer.farmTerminalView", pkgJson);
+                Assert.Contains("\"editor/title/run\"", pkgJson);
+                Assert.Contains("\"ctrl+alt+r\"", pkgJson);
                 Assert.Contains("\"type\": \"javafarmer\"", pkgJson);
                 string extJs = File.ReadAllText(Path.Combine(extDir, "extension.js"));
                 Assert.Contains("harvest", extJs);
                 Assert.Contains("diagnostics.json", extJs);
                 Assert.Contains("FarmTerminalViewProvider", extJs);
                 Assert.Contains("FarmDebugAdapter", extJs);
+                Assert.Contains("toggleMaximizedPanel", extJs);
+                Assert.Contains("type: 'ready'", extJs);
                 string manifest = File.ReadAllText(Path.Combine(tempExtRoot, "extensions.json"));
                 Assert.Contains("javafarmer.javafarmer-lsp-0.2.2", manifest);
+                Assert.Contains("\"path\": \"/", manifest);
 
                 // launch.json auto-upgrades broken "type": "java" debug configs to "type": "javafarmer"
                 string vscodeDir = Path.Combine(tempExtRoot, ".vscode");
@@ -392,6 +397,37 @@ namespace JavaFarmer.Plugin.Tests
             DateTime t0 = new DateTime(2026, 11, 28, 12, 0, 0, DateTimeKind.Utc);
             Assert.True(SaveFiles.ShouldSkipDiskRewrite("new vscode edit", "stale window text", externalEditorActive: true, diskMtimeUtc: t0.AddSeconds(2), lastGameWriteUtc: t0));
             Assert.False(SaveFiles.ShouldSkipDiskRewrite("older disk text", "newer game text", externalEditorActive: true, diskMtimeUtc: t0, lastGameWriteUtc: t0));
+
+            // When SaveFiles skips overwriting an identical save file, it still creates missing backup files without bumping save mtime
+            string tmpSave = Path.Combine(Path.GetTempPath(), "jf_save_skip_" + Guid.NewGuid().ToString("N"));
+            string tmpBackup = Path.Combine(Path.GetTempPath(), "jf_backup_skip_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpSave);
+                Directory.CreateDirectory(tmpBackup);
+                string mainPath = Path.Combine(tmpSave, "main.java");
+                File.WriteAllText(mainPath, "void main() {\n    harvest();\n}");
+                DateTime oldMtime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                File.SetLastWriteTimeUtc(mainPath, oldMtime);
+
+                bool writeSafelyCalled = false;
+                SaveFiles.WriteCodeFiles(
+                    new List<SaveFiles.CodeFile> { new SaveFiles.CodeFile("main", ".java", "void main() {\r\n    harvest();\r\n}") },
+                    new[] { "main" },
+                    tmpSave,
+                    tmpBackup,
+                    (b, d, txt) => { writeSafelyCalled = true; },
+                    externalEditorActive: true);
+
+                Assert.False(writeSafelyCalled);
+                Assert.Equal(oldMtime, File.GetLastWriteTimeUtc(mainPath));
+                Assert.True(File.Exists(Path.Combine(tmpBackup, "main.java")));
+            }
+            finally
+            {
+                try { Directory.Delete(tmpSave, true); } catch { }
+                try { Directory.Delete(tmpBackup, true); } catch { }
+            }
 
             // 2. LiveFarmBridgeServer pure HTTP parsing, constant-time auth, clamping, and JSON state formatting
             string tok = LiveFarmBridgeServer.GenerateSessionToken();

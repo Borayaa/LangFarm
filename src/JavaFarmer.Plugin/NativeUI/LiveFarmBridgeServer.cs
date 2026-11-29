@@ -9,6 +9,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -66,10 +67,21 @@ namespace JavaFarmer.Plugin.NativeUI
         private static int captureRtW;
         private static int captureRtH;
 
+        private static readonly object stateLock = new object();
+        private static string cachedStateJson = "";
+        private static long lastStateRequestTicksUtc;
+        private static float nextStateSnapshotTime;
+
+        private static bool encodeMethodResolved;
+        private static MethodInfo mImageConversionEncodeToJpg;
+        private static MethodInfo mTextureEncodeToJpg;
+
         public static int Port => boundPort;
         public static bool IsRunning => running && boundPort > 0;
         public static bool HasRecentFrameSubscriber =>
             (DateTime.UtcNow.Ticks - Interlocked.Read(ref lastFrameRequestTicksUtc)) < TimeSpan.FromSeconds(FrameActiveWindowSec).Ticks;
+        public static bool HasRecentStateSubscriber =>
+            (DateTime.UtcNow.Ticks - Interlocked.Read(ref lastStateRequestTicksUtc)) < TimeSpan.FromSeconds(4.0).Ticks;
 
         public static void EnsureStarted()
         {
@@ -137,8 +149,10 @@ namespace JavaFarmer.Plugin.NativeUI
         public static void ProcessPendingCommandsOnMainThread()
         {
             int budget = 8;
+            bool ranAny = false;
             while (budget-- > 0 && pendingCommands.TryDequeue(out var cmd))
             {
+                ranAny = true;
                 try
                 {
                     ExecuteCommandOnMainThread(cmd);
@@ -153,6 +167,88 @@ namespace JavaFarmer.Plugin.NativeUI
                     cmd.Done.Set();
                 }
             }
+
+            if (ranAny)
+                RefreshStateSnapshotOnMainThread(force: true);
+        }
+
+        /// <summary>
+        /// Refreshes the cached /state JSON safely on Unity's main thread so ThreadPool HTTP workers
+        /// never touch UnityEngine / MainSim / OptionHolder APIs off the main thread.
+        /// </summary>
+        public static void RefreshStateSnapshotOnMainThread(bool force = false)
+        {
+            if (!running) return;
+            if (!force)
+            {
+                bool active = HasRecentStateSubscriber || HasRecentFrameSubscriber || NativeStudioHost.ActiveScreen != StudioScreenKind.None;
+                if (!active && !string.IsNullOrEmpty(cachedStateJson)) return;
+                if (Time.unscaledTime < nextStateSnapshotTime) return;
+            }
+            nextStateSnapshotTime = Time.unscaledTime + 0.25f;
+
+            string json = BuildLiveStateJson();
+            lock (stateLock)
+            {
+                cachedStateJson = json;
+            }
+        }
+
+        private static byte[] EncodeTextureToJpgSafe(Texture2D tex, int quality)
+        {
+            if (tex == null) return null;
+            if (!encodeMethodResolved)
+            {
+                encodeMethodResolved = true;
+                try
+                {
+                    var imgConv = Type.GetType("UnityEngine.ImageConversion, UnityEngine.ImageConversionModule")
+                        ?? Type.GetType("UnityEngine.ImageConversion, UnityEngine");
+                    if (imgConv != null)
+                        mImageConversionEncodeToJpg = imgConv.GetMethod("EncodeToJPG", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(Texture2D), typeof(int) }, null);
+                }
+                catch { }
+                try
+                {
+                    mTextureEncodeToJpg = typeof(Texture2D).GetMethod("EncodeToJPG", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int) }, null);
+                }
+                catch { }
+            }
+
+            if (mImageConversionEncodeToJpg != null)
+                return mImageConversionEncodeToJpg.Invoke(null, new object[] { tex, quality }) as byte[];
+            if (mTextureEncodeToJpg != null)
+                return mTextureEncodeToJpg.Invoke(tex, new object[] { quality }) as byte[];
+            return null;
+        }
+
+        private static Camera FindBestFarmCamera()
+        {
+            Camera cam = Camera.main;
+            if (cam != null && cam.enabled) return cam;
+
+            try
+            {
+                var all = Camera.allCameras;
+                if (all != null)
+                {
+                    Camera fallback = null;
+                    for (int i = 0; i < all.Length; i++)
+                    {
+                        var c = all[i];
+                        if (c == null || !c.enabled || c.targetTexture != null) continue;
+                        if (c.name != null && c.name.IndexOf("ui", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            if (fallback == null) fallback = c;
+                            continue;
+                        }
+                        return c;
+                    }
+                    if (fallback != null) return fallback;
+                }
+            }
+            catch { }
+            return cam;
         }
 
         /// <summary>
@@ -165,7 +261,7 @@ namespace JavaFarmer.Plugin.NativeUI
             if (Time.unscaledTime < nextFrameCaptureTime) return;
             nextFrameCaptureTime = Time.unscaledTime + FrameCaptureIntervalSec;
 
-            Camera cam = Camera.main;
+            Camera cam = FindBestFarmCamera();
             if (cam == null) return;
 
             var dims = ClampFrameDimensions(requestedWidth, requestedHeight);
@@ -193,7 +289,7 @@ namespace JavaFarmer.Plugin.NativeUI
                     RenderTexture.active = captureRt;
                     captureTex.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
                     captureTex.Apply(false, false);
-                    byte[] jpg = ImageConversion.EncodeToJPG(captureTex, 72);
+                    byte[] jpg = EncodeTextureToJpgSafe(captureTex, 72);
                     if (jpg != null && jpg.Length > 0)
                     {
                         lock (frameLock)
@@ -411,7 +507,11 @@ namespace JavaFarmer.Plugin.NativeUI
 
                 if (req.Method == "GET" && req.Path == "/state")
                 {
-                    string json = BuildLiveStateJson();
+                    Interlocked.Exchange(ref lastStateRequestTicksUtc, DateTime.UtcNow.Ticks);
+                    string json;
+                    lock (stateLock) json = cachedStateJson;
+                    if (string.IsNullOrEmpty(json))
+                        json = FormatStateJson(false, false, "main", "Save0", 1, 0, 0, 1, null, "", null, null);
                     WriteBytes(stream, BuildHttpResponse(200, "OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes(json)));
                     return;
                 }

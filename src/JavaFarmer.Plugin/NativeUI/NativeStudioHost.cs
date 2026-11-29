@@ -202,6 +202,7 @@ namespace JavaFarmer.Plugin.NativeUI
 
             // Poll VS Code commands, live HTTP bridge commands, writeback, breakpoints, 3D tile highlights & plot HUD
             LiveFarmBridgeServer.ProcessPendingCommandsOnMainThread();
+            LiveFarmBridgeServer.RefreshStateSnapshotOnMainThread();
             StudioBridgeService.Tick();
             farmHudOverlay.Tick(ActiveScreen != StudioScreenKind.None);
 
