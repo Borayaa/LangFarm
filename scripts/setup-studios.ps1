@@ -21,6 +21,8 @@ $StudiosRoot = if ([string]::IsNullOrWhiteSpace($TargetDir)) { Join-Path $Script
 $VsCodeDir = Join-Path $StudiosRoot "vscode"
 $VsCodeData = Join-Path $StudiosRoot "vscode-data"
 $VsCodeExt = Join-Path $StudiosRoot "vscode-extensions"
+$PythonDir = Join-Path $StudiosRoot "python"
+$UvDir = Join-Path $StudiosRoot "uv"
 $RStudioDir = Join-Path $StudiosRoot "rstudio"
 $RStudioData = Join-Path $StudiosRoot "rstudio-data"
 $RDir = Join-Path $StudiosRoot "r"
@@ -34,7 +36,7 @@ function Emit-Progress {
     Write-Output "@@PROGRESS|$p|$Message"
 }
 
-New-Item -ItemType Directory -Force -Path $StudiosRoot, $VsCodeDir, $VsCodeData, $VsCodeExt, $RStudioDir, $RStudioData, $RDir, $RLibDir, $BeekeeperDir, $BeekeeperData | Out-Null
+New-Item -ItemType Directory -Force -Path $StudiosRoot, $VsCodeDir, $VsCodeData, $VsCodeExt, $PythonDir, $UvDir, $RStudioDir, $RStudioData, $RDir, $RLibDir, $BeekeeperDir, $BeekeeperData | Out-Null
 
 $VsCodeExtensions = @(
     "ms-python.python",
@@ -175,7 +177,51 @@ if (-not $BkUnpacked) {
         Emit-Progress 56 "[3/5] Portable Beekeeper Studio (x64) already installed."
     }
 } else {
-    Emit-Progress 56 "[3/5] Unpacked Beekeeper Studio (x64) already installed."
+    Emit-Progress 56 "[3/6] Unpacked Beekeeper Studio (x64) already installed."
+}
+
+# 3b. Portable uv (Windows x64) + Portable Python (Windows x64 python-build-standalone)
+$UvExe = Join-Path $UvDir "uv.exe"
+if (-not (Test-PeX64 -Path $UvExe)) {
+    if (Test-Path $UvExe) { Remove-Item -Force $UvExe -ErrorAction SilentlyContinue }
+    Emit-Progress 57 "[3b/6] Downloading portable uv (Windows x64)..."
+    $headers = @{ "User-Agent" = "JavaFarmer-Studio-Setup" }
+    $uvRel = Invoke-RestMethod -Uri "https://api.github.com/repos/astral-sh/uv/releases/latest" -Headers $headers
+    $uvAsset = $uvRel.assets | Where-Object { $_.name -match "(?i)x86_64.*windows.*\.zip$" -and $_.name -notmatch "sha256" } | Select-Object -First 1
+    if (-not $uvAsset) { throw "Could not locate Windows x64 uv .zip in latest astral-sh/uv release." }
+    $uvZip = Join-Path $env:TEMP "javafarmer-uv.zip"
+    Invoke-WebRequest -Uri $uvAsset.browser_download_url -OutFile $uvZip
+    Expand-Archive -Path $uvZip -DestinationPath $UvDir -Force
+    Remove-Item -Force $uvZip -ErrorAction SilentlyContinue
+    if (-not (Test-Path $UvExe)) {
+        $nestedUv = Get-ChildItem -Path $UvDir -Directory | Select-Object -First 1
+        if ($nestedUv -and (Test-Path (Join-Path $nestedUv.FullName "uv.exe"))) {
+            Get-ChildItem -Path $nestedUv.FullName | Move-Item -Destination $UvDir -Force
+            Remove-Item -Recurse -Force $nestedUv.FullName -ErrorAction SilentlyContinue
+        }
+    }
+    if (-not (Test-PeX64 -Path $UvExe)) { throw "Extracted uv.exe is not a valid Windows x64 executable." }
+}
+
+$PythonExe = Join-Path $PythonDir "python.exe"
+if (-not (Test-PeX64 -Path $PythonExe)) {
+    if (Test-Path $PythonExe) { Remove-Item -Force $PythonExe -ErrorAction SilentlyContinue }
+    Emit-Progress 58 "[3b/6] Downloading portable Python (Windows x64)..."
+    $headers = @{ "User-Agent" = "JavaFarmer-Studio-Setup" }
+    $pyRel = Invoke-RestMethod -Uri "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest" -Headers $headers
+    $pyCandidates = $pyRel.assets | Where-Object {
+        $_.name -match "(?i)x86_64-pc-windows-msvc.*install_only.*\.tar\.gz$" -and
+        $_.name -notmatch "(?i)debug|freethreaded|noopt"
+    }
+    $pyAsset = $pyCandidates | Where-Object { $_.name -match "cpython-3\.12\." -and $_.name -match "install_only_stripped" } | Select-Object -First 1
+    if (-not $pyAsset) { $pyAsset = $pyCandidates | Where-Object { $_.name -match "cpython-3\.12\." } | Select-Object -First 1 }
+    if (-not $pyAsset) { $pyAsset = $pyCandidates | Select-Object -First 1 }
+    if (-not $pyAsset) { throw "Could not locate Windows x64 install_only Python archive in latest python-build-standalone release." }
+    $pyTar = Join-Path $env:TEMP "javafarmer-python.tar.gz"
+    Invoke-WebRequest -Uri $pyAsset.browser_download_url -OutFile $pyTar
+    & tar.exe -xzf $pyTar --strip-components=1 -C $PythonDir
+    Remove-Item -Force $pyTar -ErrorAction SilentlyContinue
+    if (-not (Test-PeX64 -Path $PythonExe)) { throw "Extracted python.exe is not a valid Windows x64 executable." }
 }
 
 # 4. Portable R for Windows + tidyverse/DBI/RSQLite/jsonlite
@@ -257,4 +303,4 @@ if (-not (Test-Path $RStudioExe) -and -not (Test-Path (Join-Path $RStudioDir "bi
     }
 }
 
-Emit-Progress 100 "All portable studios ready (VS Code + 14 ext, RStudio + R + tidyverse, Beekeeper Studio x64)!"
+Emit-Progress 100 "All portable studios ready (VS Code + 14 ext, Python + uv, RStudio + R + tidyverse, Beekeeper Studio x64)!"

@@ -204,6 +204,8 @@ func stageLabelForPath(p string) string {
 		return "Extracting VS Code (+14 Language Extensions)"
 	case strings.Contains(k, "/studios/vscode/"):
 		return "Extracting Visual Studio Code"
+	case strings.Contains(k, "/studios/python/") || strings.Contains(k, "/studios/uv/"):
+		return "Extracting Portable Python + uv"
 	case strings.Contains(k, "/studios/rstudio/"):
 		return "Extracting RStudio Desktop"
 	case strings.Contains(k, "/studios/r-library/") || strings.Contains(k, "/studios/r/"):

@@ -13,7 +13,6 @@ using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
-using HarmonyLib;
 using JavaFarmer.Plugin.Sql;
 using UnityEngine;
 
@@ -42,17 +41,59 @@ namespace JavaFarmer.Plugin.NativeUI
         private static DateTime lastBreakpointsUtc = DateTime.MinValue;
 
         private static readonly MethodInfo mStartExecution =
-            AccessTools.Method(typeof(MainSim), "StartExecution", new[] { typeof(CodeWindow), typeof(bool) })
-            ?? AccessTools.Method(typeof(MainSim), "StartCodeWindow")
-            ?? AccessTools.Method(typeof(MainSim), "RunCodeWindow");
+            FindMethodSilent(typeof(MainSim), "StartExecution", new[] { typeof(CodeWindow), typeof(bool) })
+            ?? FindMethodSilent(typeof(MainSim), "StartCodeWindow")
+            ?? FindMethodSilent(typeof(MainSim), "RunCodeWindow");
 
         private static readonly MethodInfo mStopExecution =
-            AccessTools.Method(typeof(MainSim), "StopExecution", Type.EmptyTypes)
-            ?? AccessTools.Method(typeof(MainSim), "StopCode", Type.EmptyTypes);
+            FindMethodSilent(typeof(MainSim), "StopExecution", Type.EmptyTypes)
+            ?? FindMethodSilent(typeof(MainSim), "StopCode", Type.EmptyTypes);
 
         private static readonly FieldInfo fCodeWindowBreakpoints =
-            AccessTools.Field(typeof(CodeWindow), "breakpoints")
-            ?? AccessTools.Field(typeof(CodeWindow), "breakPoints");
+            FindFieldSilent(typeof(CodeWindow), "breakpoints")
+            ?? FindFieldSilent(typeof(CodeWindow), "breakPoints");
+
+        internal static MethodInfo FindMethodSilent(Type type, string name, Type[] paramTypes = null)
+        {
+            if (type == null || string.IsNullOrEmpty(name)) return null;
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+            for (var cur = type; cur != null; cur = cur.BaseType)
+            {
+                try
+                {
+                    if (paramTypes != null)
+                    {
+                        var exact = cur.GetMethod(name, flags, null, paramTypes, null);
+                        if (exact != null) return exact;
+                    }
+                    else
+                    {
+                        foreach (var m in cur.GetMethods(flags))
+                        {
+                            if (m.Name == name) return m;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        internal static FieldInfo FindFieldSilent(Type type, string name)
+        {
+            if (type == null || string.IsNullOrEmpty(name)) return null;
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+            for (var cur = type; cur != null; cur = cur.BaseType)
+            {
+                try
+                {
+                    var f = cur.GetField(name, flags);
+                    if (f != null) return f;
+                }
+                catch { }
+            }
+            return null;
+        }
 
         public static string LastStatusMessage { get; private set; } = "";
 
@@ -259,9 +300,9 @@ namespace JavaFarmer.Plugin.NativeUI
                 catch { }
 
                 // Invoke CodeWindow.Run / Execute or MainSim execution starter
-                var runBtnMethod = AccessTools.Method(typeof(CodeWindow), "StartExecution", Type.EmptyTypes)
-                    ?? AccessTools.Method(typeof(CodeWindow), "Run", Type.EmptyTypes)
-                    ?? AccessTools.Method(typeof(CodeWindow), "ToggleExecution", Type.EmptyTypes);
+                var runBtnMethod = FindMethodSilent(typeof(CodeWindow), "StartExecution", Type.EmptyTypes)
+                    ?? FindMethodSilent(typeof(CodeWindow), "Run", Type.EmptyTypes)
+                    ?? FindMethodSilent(typeof(CodeWindow), "ToggleExecution", Type.EmptyTypes);
 
                 if (runBtnMethod != null)
                 {
@@ -302,8 +343,8 @@ namespace JavaFarmer.Plugin.NativeUI
                 }
                 else
                 {
-                    var sim = AccessTools.Field(typeof(MainSim), "sim")?.GetValue(ms) as Simulation;
-                    var stopM = sim != null ? AccessTools.Method(sim.GetType(), "StopExecution", Type.EmptyTypes) : null;
+                    var sim = FindFieldSilent(typeof(MainSim), "sim")?.GetValue(ms) as Simulation;
+                    var stopM = sim != null ? FindMethodSilent(sim.GetType(), "StopExecution", Type.EmptyTypes) : null;
                     stopM?.Invoke(sim, null);
                 }
 

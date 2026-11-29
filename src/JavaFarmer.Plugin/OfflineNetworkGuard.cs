@@ -77,7 +77,7 @@ namespace JavaFarmer.Plugin
             count += TryPatch(harmony, typeof(SteamHTTP), "SendHTTPRequestAndStreamResponse", nameof(BlockBoolFalsePrefix));
 
             // 4. UnityEngine.Application.OpenURL (blocks external web URLs while preserving local folder opens)
-            var openUrl = AccessTools.Method(typeof(UnityEngine.Application), "OpenURL", new[] { typeof(string) });
+            var openUrl = typeof(UnityEngine.Application).GetMethod("OpenURL", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(string) }, null);
             if (openUrl != null)
             {
                 count += TryPatchMethod(harmony, openUrl, nameof(BlockExternalUrlPrefix));
@@ -110,10 +110,40 @@ namespace JavaFarmer.Plugin
             return patched;
         }
 
+        public static Type FindTypeSilent(string typeName)
+        {
+            if (string.IsNullOrWhiteSpace(typeName)) return null;
+            try
+            {
+                var direct = Type.GetType(typeName, throwOnError: false);
+                if (direct != null) return direct;
+            }
+            catch { }
+
+            bool simpleName = typeName.IndexOf('.') < 0;
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                try
+                {
+                    var exact = asm.GetType(typeName, throwOnError: false);
+                    if (exact != null) return exact;
+                    if (simpleName)
+                    {
+                        foreach (var t in asm.GetTypes())
+                        {
+                            if (t != null && string.Equals(t.Name, typeName, StringComparison.Ordinal))
+                                return t;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
         private static int TryPatchByTypeName(Harmony harmony, string typeName, string methodName, string prefixName)
         {
-            Type t = null;
-            try { t = AccessTools.TypeByName(typeName); } catch { }
+            Type t = FindTypeSilent(typeName);
             return t == null ? 0 : TryPatch(harmony, t, methodName, prefixName);
         }
 
@@ -121,7 +151,7 @@ namespace JavaFarmer.Plugin
         {
             try
             {
-                var prefix = AccessTools.Method(typeof(OfflineNetworkGuard), prefixName);
+                var prefix = typeof(OfflineNetworkGuard).GetMethod(prefixName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
                 if (target == null || prefix == null) return 0;
                 harmony.Patch(target, prefix: new HarmonyMethod(prefix));
                 return 1;

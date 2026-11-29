@@ -22,6 +22,7 @@ import stat
 import string
 import struct
 import sys
+import tarfile
 import tempfile
 import threading
 import trace
@@ -52,6 +53,24 @@ def make_zip_bytes(entries: dict[str, bytes], symlinks: dict[str, str] | None = 
     return buf.getvalue()
 
 
+def make_tar_gz_bytes(entries: dict[str, bytes], symlinks: dict[str, str] | None = None) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        dir_info = tarfile.TarInfo("python")
+        dir_info.type = tarfile.DIRTYPE
+        tf.addfile(dir_info)
+        for name, content in entries.items():
+            ti = tarfile.TarInfo(name)
+            ti.size = len(content)
+            tf.addfile(ti, io.BytesIO(content))
+        for link_name, target in (symlinks or {}).items():
+            ti = tarfile.TarInfo(link_name)
+            ti.type = tarfile.SYMTYPE
+            ti.linkname = target
+            tf.addfile(ti)
+    return buf.getvalue()
+
+
 def make_pe_bytes(machine: int = 0x8664) -> bytes:
     buf = bytearray(0x80)
     buf[0:2] = b"MZ"
@@ -73,6 +92,7 @@ class MockStudioServer:
         self.vsix_gzipped = True
         self.rstudio_nested = True
         self.beekeeper_fallback_exe = False
+        self.uv_nested = False
         self.marketplace_mode = "win32"  # win32 | universal | first | empty | no_versions | no_source
 
     def start(self) -> str:
@@ -233,6 +253,53 @@ class MockStudioServer:
                     self._send(200, make_pe_bytes(0x8664), "application/octet-stream")
                 elif self.path == "/beekeeper-arm64.exe":
                     self._send(200, make_pe_bytes(0xAA64), "application/octet-stream")
+                elif self.path == "/uv/latest":
+                    assets = [
+                        {"name": "uv-aarch64-pc-windows-msvc.zip", "browser_download_url": f"{parent.base_url}/uv-bad.zip"},
+                        {"name": "uv-x86_64-pc-windows-msvc.zip.sha256", "browser_download_url": f"{parent.base_url}/uv.sha256"},
+                        {"name": "uv-x86_64-pc-windows-msvc.zip", "browser_download_url": f"{parent.base_url}/uv-nested.zip" if parent.uv_nested else f"{parent.base_url}/uv.zip"},
+                    ]
+                    self._send(200, json.dumps({"assets": assets}).encode(), "application/json")
+                elif self.path == "/uv/empty":
+                    self._send(200, json.dumps({"assets": [{"name": "uv-x86_64-unknown-linux-gnu.tar.gz"}]}).encode(), "application/json")
+                elif self.path == "/uv/bad":
+                    assets = [{"name": "uv-x86_64-pc-windows-msvc.zip", "browser_download_url": f"{parent.base_url}/uv-bad.zip"}]
+                    self._send(200, json.dumps({"assets": assets}).encode(), "application/json")
+                elif self.path == "/uv.zip":
+                    self._send(200, make_zip_bytes({"uv.exe": make_pe_bytes(0x8664), "uvx.exe": make_pe_bytes(0x8664)}), "application/zip")
+                elif self.path == "/uv-nested.zip":
+                    self._send(200, make_zip_bytes({"uv-x86_64-pc-windows-msvc/uv.exe": make_pe_bytes(0x8664)}), "application/zip")
+                elif self.path == "/uv-bad.zip":
+                    self._send(200, make_zip_bytes({"uv.exe": make_pe_bytes(0xAA64)}), "application/zip")
+                elif self.path == "/python/latest":
+                    assets = [
+                        {"name": "cpython-3.12.9+20250317-x86_64-pc-windows-msvc-debug-full.tar.gz", "browser_download_url": f"{parent.base_url}/python-bad.tar.gz"},
+                        {"name": "cpython-3.13.2+20250317-x86_64-pc-windows-msvc-freethreaded-install_only.tar.gz", "browser_download_url": f"{parent.base_url}/python-bad.tar.gz"},
+                        {"name": "cpython-3.12.9+20250317-x86_64-pc-windows-msvc-install_only.tar.gz.sha256", "browser_download_url": f"{parent.base_url}/py.sha256"},
+                        {"name": "cpython-3.12.9+20250317-x86_64-pc-windows-msvc-install_only.tar.gz", "browser_download_url": f"{parent.base_url}/python.tar.gz"},
+                        {"name": "cpython-3.12.9+20250317-x86_64-pc-windows-msvc-install_only_stripped.tar.gz", "browser_download_url": f"{parent.base_url}/python.tar.gz"},
+                        {"name": "cpython-3.13.2+20250317-x86_64-pc-windows-msvc-install_only_stripped.tar.gz", "browser_download_url": f"{parent.base_url}/python.tar.gz"},
+                        {"name": "cpython-3.12.9+20250317-aarch64-pc-windows-msvc-install_only_stripped.tar.gz", "browser_download_url": f"{parent.base_url}/python-bad.tar.gz"},
+                    ]
+                    self._send(200, json.dumps({"assets": assets}).encode(), "application/json")
+                elif self.path == "/python/empty":
+                    self._send(200, json.dumps({"assets": [{"name": "cpython-3.12.9-x86_64-unknown-linux-gnu-install_only.tar.gz"}]}).encode(), "application/json")
+                elif self.path == "/python/bad":
+                    assets = [{"name": "cpython-3.12.9+20250317-x86_64-pc-windows-msvc-install_only_stripped.tar.gz", "browser_download_url": f"{parent.base_url}/python-bad.tar.gz"}]
+                    self._send(200, json.dumps({"assets": assets}).encode(), "application/json")
+                elif self.path == "/python.tar.gz":
+                    payload = make_tar_gz_bytes(
+                        {
+                            "python/python.exe": make_pe_bytes(0x8664),
+                            "python/Lib/site.py": b"# stdlib\n",
+                            "python/../../escape.txt": b"blocked",
+                            "other/ignored.txt": b"skip",
+                        },
+                        symlinks={"python/evil_link": "/etc/passwd"},
+                    )
+                    self._send(200, payload, "application/gzip")
+                elif self.path == "/python-bad.tar.gz":
+                    self._send(200, make_tar_gz_bytes({"python/python.exe": make_pe_bytes(0xAA64)}), "application/gzip")
                 else:
                     self._send(404, b"not found", "text/plain")
 
@@ -270,6 +337,8 @@ class BundlerUnitAndE2ETests(unittest.TestCase):
             CRAN_WIN_BASE_URL=f"{self.base}/cran/base/",
             CRAN_CONTRIB_ROOT_URL=f"{self.base}/cran/contrib",
             BEEKEEPER_LATEST_API_URL=f"{self.base}/beekeeper/latest",
+            UV_LATEST_API_URL=f"{self.base}/uv/latest",
+            PYTHON_STANDALONE_API_URL=f"{self.base}/python/latest",
         )
 
     def test_validate_http_url_and_helpers(self):
@@ -345,6 +414,12 @@ class BundlerUnitAndE2ETests(unittest.TestCase):
             self.assertTrue((studios / "r-library" / pkg / "DESCRIPTION").exists(), f"Missing R pkg {pkg}")
         self.assertTrue((studios / "beekeeper" / "Beekeeper Studio.exe").exists())
         self.assertTrue(bundler.is_pe_x86_64(studios / "beekeeper" / "Beekeeper Studio.exe"))
+        self.assertTrue((studios / "uv" / "uv.exe").exists())
+        self.assertTrue(bundler.is_pe_x86_64(studios / "uv" / "uv.exe"))
+        self.assertTrue((studios / "python" / "python.exe").exists())
+        self.assertTrue(bundler.is_pe_x86_64(studios / "python" / "python.exe"))
+        self.assertFalse((studios / "python" / "evil_link").exists())
+        self.assertFalse((self.tmp / "escape.txt").exists())
 
         # Second run should hit all "already present" fast paths + hyphenated extension version extraction!
         with self._patch_urls(), mock.patch.object(bundler.shutil, "which", return_value=None):
@@ -511,6 +586,46 @@ class BundlerUnitAndE2ETests(unittest.TestCase):
         with mock.patch.object(bundler, "BEEKEEPER_LATEST_API_URL", f"{self.base}/beekeeper/empty"):
             with self.assertRaises(RuntimeError):
                 bundler.fetch_beekeeper(studios3)
+
+        # fetch_uv: stale non-x64 auto-heal + nested zip flatten + missing asset error + bad PE error
+        uv_edge = self.tmp / "uv_edge"
+        (uv_edge / "uv").mkdir(parents=True)
+        (uv_edge / "uv" / "uv.exe").write_bytes(make_pe_bytes(0xAA64))
+        self.mock_srv.uv_nested = True
+        with self._patch_urls():
+            bundler.fetch_uv(uv_edge)
+        self.assertTrue(bundler.is_pe_x86_64(uv_edge / "uv" / "uv.exe"))
+        self.mock_srv.uv_nested = False
+
+        uv_err = self.tmp / "uv_err"
+        with mock.patch.object(bundler, "UV_LATEST_API_URL", f"{self.base}/uv/empty"):
+            with self.assertRaises(RuntimeError):
+                bundler.fetch_uv(uv_err)
+        with mock.patch.object(bundler, "UV_LATEST_API_URL", f"{self.base}/uv/bad"):
+            with self.assertRaises(RuntimeError):
+                bundler.fetch_uv(uv_err)
+
+        # fetch_python: stale non-x64 auto-heal + missing asset error + bad PE error + extractfile None branch
+        py_edge = self.tmp / "py_edge"
+        (py_edge / "python").mkdir(parents=True)
+        (py_edge / "python" / "python.exe").write_bytes(make_pe_bytes(0xAA64))
+        with self._patch_urls():
+            bundler.fetch_python(py_edge)
+        self.assertTrue(bundler.is_pe_x86_64(py_edge / "python" / "python.exe"))
+
+        py_err = self.tmp / "py_err"
+        with mock.patch.object(bundler, "PYTHON_STANDALONE_API_URL", f"{self.base}/python/empty"):
+            with self.assertRaises(RuntimeError):
+                bundler.fetch_python(py_err)
+        with mock.patch.object(bundler, "PYTHON_STANDALONE_API_URL", f"{self.base}/python/bad"):
+            with self.assertRaises(RuntimeError):
+                bundler.fetch_python(py_err)
+
+        # safe_extract_tar_gz when extractfile returns None
+        tar_path = self.tmp / "null_extract.tar.gz"
+        tar_path.write_bytes(make_tar_gz_bytes({"python/a.txt": b"hi"}))
+        with mock.patch.object(tarfile.TarFile, "extractfile", return_value=None):
+            self.assertEqual(bundler.safe_extract_tar_gz(tar_path, self.tmp / "null_out", strip_prefix="python/"), 0)
 
     def test_cran_parser_and_resolver_edge_cases(self):
         self.assertEqual(bundler.parse_dep_names(""), [])

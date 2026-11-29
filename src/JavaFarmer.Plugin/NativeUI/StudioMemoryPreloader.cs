@@ -52,6 +52,8 @@ namespace JavaFarmer.Plugin.NativeUI
         private static readonly string[] HighPriorityNames =
         {
             "code.exe",
+            "python.exe",
+            "uv.exe",
             "rstudio.exe",
             "rsession.exe",
             "rsession-utf8.exe",
@@ -286,7 +288,7 @@ namespace JavaFarmer.Plugin.NativeUI
 
             if (!string.IsNullOrWhiteSpace(studiosRoot) && Directory.Exists(studiosRoot))
             {
-                string[] subdirs = { "vscode", "beekeeper", "rstudio", "r", "r-library", "vscode-extensions" };
+                string[] subdirs = { "vscode", "python", "uv", "beekeeper", "rstudio", "r", "r-library", "vscode-extensions" };
                 int depth = includeExtended ? 10 : 5;
                 foreach (var sub in subdirs)
                 {

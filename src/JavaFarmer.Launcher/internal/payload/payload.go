@@ -197,6 +197,8 @@ var keepDirs = []string{
 	"bepinex/cache/",
 	"bepinex/plugins/javafarmer/studios/vscode-data/",
 	"bepinex/plugins/javafarmer/studios/vscode-extensions/",
+	"bepinex/plugins/javafarmer/studios/python/",
+	"bepinex/plugins/javafarmer/studios/uv/",
 	"bepinex/plugins/javafarmer/studios/rstudio-data/",
 	"bepinex/plugins/javafarmer/studios/beekeeper-data/",
 	"bepinex/plugins/javafarmer/studios/r-library/",

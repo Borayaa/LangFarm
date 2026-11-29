@@ -286,9 +286,44 @@ namespace JavaFarmer.Plugin.Tests
             Assert.Contains("\"r.lsp.enabled\": false", userNoR);
             Assert.Contains("\"extensions.autoUpdate\": false", userNoR);
 
-            string userWithR = StudioWorkspaceSync.MergeVsCodeUserSettingsJson(userNoR, @"C:\studios\r\bin\x64\R.exe", true);
-            Assert.Contains("\"r.lsp.enabled\": true", userWithR);
-            Assert.Contains("C:\\\\studios\\\\r\\\\bin\\\\x64\\\\R.exe", userWithR);
+            string userWithRAndPy = StudioWorkspaceSync.MergeVsCodeUserSettingsJson(userNoR, @"C:\studios\r\bin\x64\R.exe", true, @"C:\studios\python\python.exe");
+            Assert.Contains("\"r.lsp.enabled\": true", userWithRAndPy);
+            Assert.Contains("C:\\\\studios\\\\r\\\\bin\\\\x64\\\\R.exe", userWithRAndPy);
+            Assert.Contains("\"python.defaultInterpreterPath\": \"C:\\\\studios\\\\python\\\\python.exe\"", userWithRAndPy);
+            Assert.Contains("\"terminal.integrated.windowsUseConptyDll\": true", userWithRAndPy);
+            Assert.Contains("\"terminal.integrated.defaultProfile.windows\": \"Command Prompt\"", userWithRAndPy);
+            Assert.Contains("\"java.diagnostic.filter\": [\"**/*.java\"]", userWithRAndPy);
+            Assert.Equal(userWithRAndPy, StudioWorkspaceSync.MergeVsCodeUserSettingsJson(userWithRAndPy, @"C:\studios\r\bin\x64\R.exe", true, @"C:\studios\python\python.exe"));
+
+            string upgradedWs = StudioWorkspaceSync.MergeVsCodeWorkspaceSettingsJson(dirtyWorkspace);
+            Assert.Contains("\"java.project.sourcePaths\"", upgradedWs);
+            Assert.Contains("\"java.completion.favoriteStaticMembers\"", upgradedWs);
+            Assert.Contains("\"java.diagnostic.filter\": [\"**/*.java\"]", upgradedWs);
+            Assert.Contains("\"python.analysis.extraPaths\"", upgradedWs);
+            Assert.DoesNotContain("extensions.autoUpdate", upgradedWs);
+            Assert.Equal(upgradedWs, StudioWorkspaceSync.MergeVsCodeWorkspaceSettingsJson(upgradedWs));
+
+            string tempExtRoot = Path.Combine(Path.GetTempPath(), "jf_ext_test_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tempExtRoot);
+                File.WriteAllText(Path.Combine(tempExtRoot, "extensions.json"), "[\n  {\"identifier\":{\"id\":\"redhat.java\"}}\n]\n");
+                StudioWorkspaceSync.EnsureJavaFarmerVsCodeExtension(tempExtRoot);
+                string extDir = Path.Combine(tempExtRoot, "javafarmer.javafarmer-lsp-0.2.1");
+                Assert.True(File.Exists(Path.Combine(extDir, "package.json")));
+                string extJs = File.ReadAllText(Path.Combine(extDir, "extension.js"));
+                Assert.Contains("harvest", extJs);
+                Assert.Contains("diagnostics.json", extJs);
+                string manifest = File.ReadAllText(Path.Combine(tempExtRoot, "extensions.json"));
+                Assert.Contains("javafarmer.javafarmer-lsp", manifest);
+            }
+            finally
+            {
+                try { Directory.Delete(tempExtRoot, true); } catch { }
+            }
+
+            Assert.Equal(typeof(string), OfflineNetworkGuard.FindTypeSilent("System.String"));
+            Assert.Null(OfflineNetworkGuard.FindTypeSilent("JavaFarmer.DefinitelyMissing.TypeName"));
 
             string bkWineNsis = Win32StudioEmbedder.BuildLaunchArguments(StudioScreenKind.Beekeeper, "Beekeeper Studio.exe", "/save", isWine: true, isUnpackedBeekeeper: false);
             Assert.Contains("--no-sandbox", bkWineNsis);
@@ -301,7 +336,7 @@ namespace JavaFarmer.Plugin.Tests
             Assert.DoesNotContain("--disable-gpu", bkNativeUnpacked);
             Assert.Contains("--user-data-dir", bkNativeUnpacked);
 
-            string bkRetryGpu = Win32StudioEmbedder.BuildLaunchArguments(StudioScreenKind.VSCode, "Code.exe", "/save", isWine: false, isUnpackedBeekeeper: true, forceDisableGpu: true);
+            string bkRetryGpu = Win32StudioEmbedder.BuildLaunchArguments(StudioScreenKind.VSCode, "Code.exe", "/save", isWine: false, isUnpackedBeekeeper: true, forceSoftwareGpu: true);
             Assert.Contains("--disable-gpu --disable-gpu-compositing", bkRetryGpu);
 
             Assert.False(Win32StudioEmbedder.ShouldUseLayeredCloak(isWine: true));

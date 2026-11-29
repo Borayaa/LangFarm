@@ -243,6 +243,42 @@ namespace JavaFarmer.Plugin.NativeUI
             return Directory.Exists(Path.Combine(lib, "languageserver"));
         }
 
+        public static string GetBundledPythonDir()
+        {
+            string pyDir = Path.Combine(PluginDir ?? ".", "studios", "python");
+            try
+            {
+                if (File.Exists(Path.Combine(pyDir, "python.exe")))
+                    return pyDir;
+            }
+            catch { }
+            return null;
+        }
+
+        public static string GetBundledPythonExePath()
+        {
+            string pyDir = GetBundledPythonDir();
+            return string.IsNullOrEmpty(pyDir) ? null : Path.Combine(pyDir, "python.exe");
+        }
+
+        public static string GetBundledUvDir()
+        {
+            string uvDir = Path.Combine(PluginDir ?? ".", "studios", "uv");
+            try
+            {
+                if (File.Exists(Path.Combine(uvDir, "uv.exe")))
+                    return uvDir;
+            }
+            catch { }
+            return null;
+        }
+
+        public static string GetBundledUvExePath()
+        {
+            string uvDir = GetBundledUvDir();
+            return string.IsNullOrEmpty(uvDir) ? null : Path.Combine(uvDir, "uv.exe");
+        }
+
         private static int asyncSyncInFlight;
 
         /// <summary>
@@ -391,8 +427,8 @@ namespace JavaFarmer.Plugin.NativeUI
 
         /// <summary>
         /// Ensures portable VS Code's User/settings.json disables session restoration, welcome tabs,
-        /// workspace trust modals, extension auto-updates, and configures the bundled R runtime so
-        /// the R extension never fails with an empty R path or missing languageserver.
+        /// workspace trust modals, extension auto-updates, fixes ConPTY under Wine/Proton, wires the
+        /// bundled Python/uv & R runtimes, and silences JDT.LS false positives on implicit game builtins.
         /// </summary>
         public static void EnsureVsCodeUserSettings(string userDataDir)
         {
@@ -405,7 +441,8 @@ namespace JavaFarmer.Plugin.NativeUI
                 string existing = File.Exists(settingsPath) ? File.ReadAllText(settingsPath) : "";
                 string rExe = GetBundledRExePath();
                 bool enableRLsp = !string.IsNullOrEmpty(rExe) && HasBundledRLanguageServer();
-                string merged = MergeVsCodeUserSettingsJson(existing, rExe, enableRLsp);
+                string pyExe = GetBundledPythonExePath();
+                string merged = MergeVsCodeUserSettingsJson(existing, rExe, enableRLsp, pyExe);
                 if (!string.Equals(existing, merged, StringComparison.Ordinal))
                     File.WriteAllText(settingsPath, merged, new UTF8Encoding(false));
             }
@@ -414,10 +451,15 @@ namespace JavaFarmer.Plugin.NativeUI
 
         public static string MergeVsCodeUserSettingsJson(string existingJson)
         {
-            return MergeVsCodeUserSettingsJson(existingJson, rExePath: null, enableRLsp: false);
+            return MergeVsCodeUserSettingsJson(existingJson, rExePath: null, enableRLsp: false, pythonExePath: null);
         }
 
         public static string MergeVsCodeUserSettingsJson(string existingJson, string rExePath, bool enableRLsp)
+        {
+            return MergeVsCodeUserSettingsJson(existingJson, rExePath, enableRLsp, pythonExePath: null);
+        }
+
+        public static string MergeVsCodeUserSettingsJson(string existingJson, string rExePath, bool enableRLsp, string pythonExePath)
         {
             var required = new List<(string Key, string ValueLiteral, bool ForceUpdate)>
             {
@@ -431,9 +473,22 @@ namespace JavaFarmer.Plugin.NativeUI
                 ("update.mode", "\"none\"", false),
                 ("extensions.autoCheckUpdates", "false", false),
                 ("extensions.autoUpdate", "false", false),
+                ("terminal.integrated.windowsUseConptyDll", "true", true),
+                ("terminal.integrated.defaultProfile.windows", "\"Command Prompt\"", true),
+                ("python.terminal.activateEnvironment", "false", false),
+                ("python-envs.defaultEnvManager", "\"ms-python.python:system\"", false),
+                ("python-envs.defaultPackageManager", "\"ms-python.python:pip\"", false),
+                ("java.errors.incompleteClasspath.severity", "\"ignore\"", true),
+                ("java.diagnostic.filter", "[\"**/*.java\"]", true),
                 ("r.lsp.enabled", enableRLsp ? "true" : "false", true),
                 ("r.lsp.diagnostics", enableRLsp ? "true" : "false", true),
             };
+
+            if (!string.IsNullOrWhiteSpace(pythonExePath))
+            {
+                string escapedPy = "\"" + pythonExePath.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+                required.Add(("python.defaultInterpreterPath", escapedPy, true));
+            }
 
             if (!string.IsNullOrWhiteSpace(rExePath))
             {
@@ -442,6 +497,37 @@ namespace JavaFarmer.Plugin.NativeUI
                 required.Add(("r.rterm.windows", escaped, true));
             }
 
+            return MergeFlatJsonSettings(existingJson, required);
+        }
+
+        /// <summary>
+        /// Merges required workspace-level Java & Python LSP settings into .vscode/settings.json
+        /// without overwriting user preferences, and strips any legacy Application-scope keys.
+        /// </summary>
+        public static string MergeVsCodeWorkspaceSettingsJson(string existingJson)
+        {
+            string cleaned = StripApplicationScopeSettingsFromWorkspaceJson(existingJson ?? "");
+            var required = new List<(string Key, string ValueLiteral, bool ForceUpdate)>
+            {
+                ("files.autoSave", "\"afterDelay\"", false),
+                ("files.autoSaveDelay", "400", false),
+                ("editor.autoClosingBrackets", "\"always\"", false),
+                ("editor.autoClosingQuotes", "\"always\"", false),
+                ("editor.autoClosingDelete", "\"always\"", false),
+                ("editor.formatOnPaste", "true", false),
+                ("java.project.sourcePaths", "[\"\", \".javafarmer/stubs\"]", true),
+                ("java.completion.favoriteStaticMembers", "[\"JavaFarmerApi.*\", \"FarmBuiltins.*\", \"JavaFarmerApi.Entities.*\", \"JavaFarmerApi.Items.*\", \"JavaFarmerApi.Grounds.*\"]", true),
+                ("java.errors.incompleteClasspath.severity", "\"ignore\"", true),
+                ("java.diagnostic.filter", "[\"**/*.java\"]", true),
+                ("python.analysis.extraPaths", "[\".\", \".javafarmer/stubs\"]", true),
+                ("python.analysis.stubPath", "\".javafarmer/stubs\"", true),
+                ("python.analysis.diagnosticSeverityOverrides", "{ \"reportUndefinedVariable\": \"none\" }", true),
+            };
+            return MergeFlatJsonSettings(cleaned, required);
+        }
+
+        private static string MergeFlatJsonSettings(string existingJson, List<(string Key, string ValueLiteral, bool ForceUpdate)> required)
+        {
             string trimmed = (existingJson ?? "").Trim();
             if (string.IsNullOrEmpty(trimmed) || trimmed == "{}" || !trimmed.StartsWith("{") || !trimmed.EndsWith("}"))
             {
@@ -461,7 +547,7 @@ namespace JavaFarmer.Plugin.NativeUI
             var toAppend = new List<string>();
             foreach (var item in required)
             {
-                string keyPattern = "\"" + System.Text.RegularExpressions.Regex.Escape(item.Key) + "\"\\s*:\\s*(?:\"[^\"]*\"|true|false|-?\\d+(?:\\.\\d+)?)";
+                string keyPattern = "\"" + System.Text.RegularExpressions.Regex.Escape(item.Key) + "\"\\s*:\\s*(?:\"[^\"]*\"|\\[[^\\]]*\\]|\\{[^\\}]*\\}|true|false|-?\\d+(?:\\.\\d+)?)";
                 var m = System.Text.RegularExpressions.Regex.Match(body, keyPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
                 if (!m.Success)
                 {
@@ -522,9 +608,261 @@ namespace JavaFarmer.Plugin.NativeUI
             return result;
         }
 
+        /// <summary>
+        /// Materializes the built-in zero-dependency JavaFarmer VS Code language support extension
+        /// directly into extensionsDir so harvest(), plant(), move(), Entities.*, FarmDB.*, Polyglot.*,
+        /// and live mod compiler diagnostics (.javafarmer/diagnostics.json) work out-of-the-box offline.
+        /// </summary>
+        public static void EnsureJavaFarmerVsCodeExtension(string extensionsDir)
+        {
+            if (string.IsNullOrWhiteSpace(extensionsDir)) return;
+            try
+            {
+                const string folderName = "javafarmer.javafarmer-lsp-0.2.1";
+                string extFolder = Path.Combine(extensionsDir, folderName);
+                Directory.CreateDirectory(extFolder);
+
+                string pkgPath = Path.Combine(extFolder, "package.json");
+                string jsPath = Path.Combine(extFolder, "extension.js");
+
+                string pkgJson = BuildJavaFarmerExtensionPackageJson();
+                if (!File.Exists(pkgPath) || !string.Equals(File.ReadAllText(pkgPath), pkgJson, StringComparison.Ordinal))
+                    File.WriteAllText(pkgPath, pkgJson, new UTF8Encoding(false));
+
+                string extJs = BuildJavaFarmerExtensionJs();
+                if (!File.Exists(jsPath) || !string.Equals(File.ReadAllText(jsPath), extJs, StringComparison.Ordinal))
+                    File.WriteAllText(jsPath, extJs, new UTF8Encoding(false));
+
+                // Register in extensions.json if an extensions manifest exists and doesn't list us yet
+                string manifestPath = Path.Combine(extensionsDir, "extensions.json");
+                if (File.Exists(manifestPath))
+                {
+                    string raw = File.ReadAllText(manifestPath);
+                    if (raw.IndexOf("javafarmer.javafarmer-lsp", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        int closeIdx = raw.LastIndexOf(']');
+                        if (closeIdx > 0)
+                        {
+                            string entry =
+                                "  {\n" +
+                                "    \"identifier\": { \"id\": \"javafarmer.javafarmer-lsp\" },\n" +
+                                "    \"version\": \"0.2.1\",\n" +
+                                "    \"location\": { \"$mid\": 1, \"path\": \"" + folderName + "\", \"scheme\": \"file\" },\n" +
+                                "    \"relativeLocation\": \"" + folderName + "\"\n" +
+                                "  }\n";
+                            string prefix = raw.Substring(0, closeIdx).TrimEnd();
+                            string sep = prefix.EndsWith("[") ? "\n" : ",\n";
+                            File.WriteAllText(manifestPath, prefix + sep + entry + "]\n", new UTF8Encoding(false));
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static string BuildJavaFarmerExtensionPackageJson()
+        {
+            return
+@"{
+  ""name"": ""javafarmer-lsp"",
+  ""displayName"": ""JavaFarmer Farm API & Live Diagnostics"",
+  ""description"": ""Provides autocomplete, hover docs, signature help, and live mod compiler diagnostics for The Farmer Was Replaced across Java, Python, R, C, C++, C#, Rust, Zig, and JS."",
+  ""version"": ""0.2.1"",
+  ""publisher"": ""javafarmer"",
+  ""engines"": { ""vscode"": ""^1.80.0"" },
+  ""categories"": [""Programming Languages"", ""Linters""],
+  ""activationEvents"": [""onStartupFinished""],
+  ""main"": ""./extension.js""
+}
+";
+        }
+
+        public static string BuildJavaFarmerExtensionJs()
+        {
+            return
+@"const vscode = require('vscode');
+const fs = require('fs');
+const path = require('path');
+
+const BUILTINS = [
+  { name: 'harvest', sig: 'harvest() -> boolean', doc: 'Harvests the entity under the drone if ready. Returns true if harvested.' },
+  { name: 'canHarvest', alias: 'can_harvest', sig: 'canHarvest() -> boolean', doc: 'Returns true if the crop under the drone is fully grown and ready to harvest.' },
+  { name: 'plant', sig: 'plant(entity) -> boolean', doc: 'Plants the given entity (e.g. Entities.Carrot, Entities.Pumpkin, Entities.Bush, Entities.Tree, Entities.Sunflower).' },
+  { name: 'move', sig: 'move(direction) -> boolean', doc: 'Moves the drone one tile in the given direction (North, East, South, West).' },
+  { name: 'till', sig: 'till() -> void', doc: 'Tills the ground under the drone between Grounds.Grassland and Grounds.Soil.' },
+  { name: 'useItem', alias: 'use_item', sig: 'useItem(item, n?) -> boolean', doc: 'Uses an item from inventory (e.g. Items.Water, Items.Fertilizer, Items.Weird_Substance).' },
+  { name: 'getGroundType', alias: 'get_ground_type', sig: 'getGroundType() -> Ground', doc: 'Returns the ground type under the drone (Grounds.Grassland or Grounds.Soil).' },
+  { name: 'getEntityType', alias: 'get_entity_type', sig: 'getEntityType() -> Entity | null', doc: 'Returns the entity currently on the tile under the drone, or null if empty.' },
+  { name: 'getPosX', alias: 'get_pos_x', sig: 'getPosX() -> int', doc: 'Returns the current X coordinate of the drone (0 to getWorldSize() - 1).' },
+  { name: 'getPosY', alias: 'get_pos_y', sig: 'getPosY() -> int', doc: 'Returns the current Y coordinate of the drone (0 to getWorldSize() - 1).' },
+  { name: 'getWorldSize', alias: 'get_world_size', sig: 'getWorldSize() -> int', doc: 'Returns the current width/height of the square farm grid.' },
+  { name: 'getWater', alias: 'get_water', sig: 'getWater() -> double', doc: 'Returns the water level (0.0 to 1.0) of the tile under the drone.' },
+  { name: 'numItems', alias: 'num_items', sig: 'numItems(item) -> int', doc: 'Returns how many of the specified Item are currently in your inventory.' },
+  { name: 'measure', sig: 'measure(direction?) -> any', doc: 'Measures sunflower petals, cactus height, treasure position, or dinosaur apple position.' },
+  { name: 'getCompanion', alias: 'get_companion', sig: 'getCompanion() -> [Entity, [x, y]]', doc: 'Returns the polyculture companion preference (entity and target coordinates) of the plant under the drone.' },
+  { name: 'swap', sig: 'swap(direction) -> boolean', doc: 'Swaps the entity under the drone with the adjacent tile in the given direction (used for cactus sorting).' },
+  { name: 'clear', sig: 'clear() -> void', doc: 'Resets the farm grid and returns the drone to (0, 0).' },
+  { name: 'doAFlip', alias: 'do_a_flip', sig: 'doAFlip() -> void', doc: 'Makes the drone perform a flip animation.' },
+  { name: 'petThePiggy', alias: 'pet_the_piggy', sig: 'petThePiggy() -> void', doc: 'Pets the piggy!' },
+  { name: 'changeHat', alias: 'change_hat', sig: 'changeHat(hat) -> void', doc: 'Changes the drone hat (e.g. Hats.Straw_Hat, Hats.Dinosaur_Hat).' },
+  { name: 'spawnDrone', alias: 'spawn_drone', sig: 'spawnDrone(fn) -> Drone | null', doc: 'Spawns an additional drone running the given function.' },
+  { name: 'waitFor', alias: 'wait_for', sig: 'waitFor(drone) -> any', doc: 'Waits for a spawned drone to finish and returns its result.' },
+  { name: 'hasFinished', alias: 'has_finished', sig: 'hasFinished(drone) -> boolean', doc: 'Returns true if a spawned drone has finished running.' },
+  { name: 'numDrones', alias: 'num_drones', sig: 'numDrones() -> int', doc: 'Returns the current number of active drones.' },
+  { name: 'maxDrones', alias: 'max_drones', sig: 'maxDrones() -> int', doc: 'Returns the maximum number of drones allowed.' },
+  { name: 'quickPrint', alias: 'quick_print', sig: 'quickPrint(value) -> void', doc: 'Prints immediately to the output log without waiting a simulation tick.' },
+  { name: 'print', sig: 'print(value) -> void', doc: 'Prints a message above the drone and to the output log.' },
+  { name: 'North', kind: 'const', sig: 'Direction North', doc: 'Cardinal direction North (+Y).' },
+  { name: 'East', kind: 'const', sig: 'Direction East', doc: 'Cardinal direction East (+X).' },
+  { name: 'South', kind: 'const', sig: 'Direction South', doc: 'Cardinal direction South (-Y).' },
+  { name: 'West', kind: 'const', sig: 'Direction West', doc: 'Cardinal direction West (-X).' },
+  { name: 'Entities', kind: 'enum', sig: 'enum Entities', doc: 'Farm entities: Grass, Bush, Tree, Carrot, Pumpkin, Sunflower, Cactus, Hedge, Treasure, Apple, Dead_Pumpkin.' },
+  { name: 'Items', kind: 'enum', sig: 'enum Items', doc: 'Inventory items: Hay, Wood, Carrot, Pumpkin, Power, Cactus, Gold, Bone, Water, Fertilizer, Weird_Substance.' },
+  { name: 'Grounds', kind: 'enum', sig: 'enum Grounds', doc: 'Tile ground types: Grassland, Soil.' },
+  { name: 'Hats', kind: 'enum', sig: 'enum Hats', doc: 'Drone hats: Straw_Hat, Brown_Hat, Gray_Hat, Green_Hat, Purple_Hat, Traffic_Cone, Dinosaur_Hat, etc.' },
+  { name: 'Unlocks', kind: 'enum', sig: 'enum Unlocks', doc: 'Tech tree unlocks: Speed, Expand, Plant, Carrots, Watering, Trees, Sunflowers, Pumpkins, Polyculture, Mazes, Megafarm, Dinosaurs, Cactus.' },
+  { name: 'FarmDB', kind: 'enum', sig: 'class FarmDB', doc: 'Live SQLite farm database bridge: FarmDB.query(sql), FarmDB.scalar(sql), FarmDB.scalarNumber(sql), FarmDB.execute(sql).' },
+  { name: 'Polyglot', kind: 'enum', sig: 'class Polyglot', doc: 'Cross-language message bus: Polyglot.publish(channel, key, value), Polyglot.fetch(channel, key), Polyglot.fetchNumber(channel, key).' }
+];
+
+const MEMBERS = {
+  Entities: ['Grass', 'Bush', 'Tree', 'Carrot', 'Pumpkin', 'Sunflower', 'Cactus', 'Hedge', 'Treasure', 'Apple', 'Dead_Pumpkin'],
+  Items: ['Hay', 'Wood', 'Carrot', 'Pumpkin', 'Power', 'Cactus', 'Gold', 'Bone', 'Water', 'Fertilizer', 'Weird_Substance'],
+  Grounds: ['Grassland', 'Soil'],
+  Hats: ['Straw_Hat', 'Brown_Hat', 'Gray_Hat', 'Green_Hat', 'Purple_Hat', 'Traffic_Cone', 'Dinosaur_Hat', 'Wizard_Hat', 'Sunflower_Hat', 'Carrot_Hat', 'Pumpkin_Hat', 'Cactus_Hat', 'Tree_Hat', 'Gold_Hat'],
+  Unlocks: ['Speed', 'Expand', 'Plant', 'Carrots', 'Watering', 'Trees', 'Sunflowers', 'Pumpkins', 'Polyculture', 'Mazes', 'Megafarm', 'Dinosaurs', 'Cactus', 'Fertilizer', 'Leaderboard'],
+  FarmDB: ['query', 'scalar', 'scalarNumber', 'execute'],
+  Polyglot: ['publish', 'fetch', 'fetchNumber']
+};
+
+const LOOKUP = new Map();
+for (const b of BUILTINS) {
+  LOOKUP.set(b.name, b);
+  if (b.alias) LOOKUP.set(b.alias, b);
+}
+
+const LANGUAGES = ['java', 'python', 'r', 'c', 'cpp', 'csharp', 'rust', 'zig', 'javascript'];
+
+function syncModDiagnostics(collection) {
+  collection.clear();
+  const folders = vscode.workspace.workspaceFolders || [];
+  for (const folder of folders) {
+    const diagPath = path.join(folder.uri.fsPath, '.javafarmer', 'diagnostics.json');
+    if (!fs.existsSync(diagPath)) continue;
+    try {
+      const items = JSON.parse(fs.readFileSync(diagPath, 'utf8'));
+      if (!Array.isArray(items)) continue;
+      const byFile = new Map();
+      for (const item of items) {
+        if (!item || !item.file) continue;
+        const fullPath = path.isAbsolute(item.file) ? item.file : path.join(folder.uri.fsPath, item.file);
+        const line = Math.max(0, (item.line || 1) - 1);
+        const col = Math.max(0, (item.column || 1) - 1);
+        const range = new vscode.Range(line, col, line, col + 12);
+        const sev = String(item.severity || 'error').toLowerCase() === 'warning'
+          ? vscode.DiagnosticSeverity.Warning
+          : vscode.DiagnosticSeverity.Error;
+        const diag = new vscode.Diagnostic(range, String(item.message || 'Compiler error'), sev);
+        diag.source = 'JavaFarmer';
+        if (!byFile.has(fullPath)) byFile.set(fullPath, []);
+        byFile.get(fullPath).push(diag);
+      }
+      for (const [filePath, list] of byFile.entries()) {
+        collection.set(vscode.Uri.file(filePath), list);
+      }
+    } catch (_) {}
+  }
+}
+
+function activate(context) {
+  const selector = LANGUAGES.map((language) => ({ scheme: 'file', language }));
+
+  const completionProvider = vscode.languages.registerCompletionItemProvider(
+    selector,
+    {
+      provideCompletionItems(document, position) {
+        const linePrefix = document.lineAt(position).text.slice(0, position.character);
+        const dotMatch = /([A-Za-z_][A-Za-z0-9_]*)\.\w*$/.exec(linePrefix);
+        if (dotMatch && MEMBERS[dotMatch[1]]) {
+          return MEMBERS[dotMatch[1]].map((m) => {
+            const isFn = dotMatch[1] === 'FarmDB' || dotMatch[1] === 'Polyglot';
+            const item = new vscode.CompletionItem(m, isFn ? vscode.CompletionItemKind.Method : vscode.CompletionItemKind.EnumMember);
+            item.detail = `${dotMatch[1]}.${m}`;
+            return item;
+          });
+        }
+        const items = [];
+        const isSnake = document.languageId === 'python' || document.languageId === 'r' || document.languageId === 'c' || document.languageId === 'cpp' || document.languageId === 'rust';
+        for (const b of BUILTINS) {
+          const label = (isSnake && b.alias) ? b.alias : b.name;
+          const kind = b.kind === 'const'
+            ? vscode.CompletionItemKind.Constant
+            : (b.kind === 'enum' ? vscode.CompletionItemKind.Enum : vscode.CompletionItemKind.Function);
+          const item = new vscode.CompletionItem(label, kind);
+          item.detail = b.sig;
+          item.documentation = new vscode.MarkdownString(b.doc);
+          items.push(item);
+        }
+        return items;
+      }
+    },
+    '.'
+  );
+
+  const hoverProvider = vscode.languages.registerHoverProvider(selector, {
+    provideHover(document, position) {
+      const range = document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
+      if (!range) return null;
+      const word = document.getText(range);
+      const entry = LOOKUP.get(word);
+      if (!entry) return null;
+      const md = new vscode.MarkdownString();
+      md.appendCodeblock(entry.sig, document.languageId);
+      md.appendMarkdown(entry.doc + '\n\n*(JavaFarmer Farm API)*');
+      return new vscode.Hover(md, range);
+    }
+  });
+
+  const sigProvider = vscode.languages.registerSignatureHelpProvider(
+    selector,
+    {
+      provideSignatureHelp(document, position) {
+        const prefix = document.lineAt(position).text.slice(0, position.character);
+        const m = /([A-Za-z_][A-Za-z0-9_]*)\([^()]*$/.exec(prefix);
+        if (!m) return null;
+        const entry = LOOKUP.get(m[1]);
+        if (!entry || entry.kind) return null;
+        const help = new vscode.SignatureHelp();
+        help.signatures = [new vscode.SignatureInformation(entry.sig, entry.doc)];
+        help.activeSignature = 0;
+        help.activeParameter = 0;
+        return help;
+      }
+    },
+    '(',
+    ','
+  );
+
+  const diagCollection = vscode.languages.createDiagnosticCollection('javafarmer');
+  const watcher = vscode.workspace.createFileSystemWatcher('**/.javafarmer/diagnostics.json');
+  watcher.onDidChange(() => syncModDiagnostics(diagCollection));
+  watcher.onDidCreate(() => syncModDiagnostics(diagCollection));
+  watcher.onDidDelete(() => syncModDiagnostics(diagCollection));
+  syncModDiagnostics(diagCollection);
+
+  context.subscriptions.push(completionProvider, hoverProvider, sigProvider, diagCollection, watcher);
+}
+
+function deactivate() {}
+
+module.exports = { activate, deactivate };
+";
+        }
+
         private static void EnsureVsCodeWorkspaceFiles(string saveDir)
         {
             EnsureVsCodeUserSettings(GetVsCodeUserDataDir());
+            EnsureJavaFarmerVsCodeExtension(GetVsCodeExtensionsDir());
 
             string vscodeDir = Path.Combine(saveDir, ".vscode");
             Directory.CreateDirectory(vscodeDir);
@@ -543,11 +881,11 @@ namespace JavaFarmer.Plugin.NativeUI
             sb.AppendLine("}");
             File.WriteAllText(extFile, sb.ToString(), new UTF8Encoding(false));
 
-            // .vscode/settings.json (strictly Workspace-scope settings only — Application-scope keys live in User/settings.json)
+            // .vscode/settings.json (strictly Workspace-scope settings + Java/Python LSP config)
             string settingsFile = Path.Combine(vscodeDir, "settings.json");
             if (!File.Exists(settingsFile))
             {
-                const string settingsJson =
+                const string baseSettingsJson =
 @"{
   ""files.autoSave"": ""afterDelay"",
   ""files.autoSaveDelay"": 400,
@@ -574,16 +912,16 @@ namespace JavaFarmer.Plugin.NativeUI
   }
 }
 ";
-                File.WriteAllText(settingsFile, settingsJson, new UTF8Encoding(false));
+                File.WriteAllText(settingsFile, MergeVsCodeWorkspaceSettingsJson(baseSettingsJson), new UTF8Encoding(false));
             }
             else
             {
                 try
                 {
                     string existing = File.ReadAllText(settingsFile);
-                    string cleaned = StripApplicationScopeSettingsFromWorkspaceJson(existing);
-                    if (!string.Equals(existing, cleaned, StringComparison.Ordinal))
-                        File.WriteAllText(settingsFile, cleaned, new UTF8Encoding(false));
+                    string upgraded = MergeVsCodeWorkspaceSettingsJson(existing);
+                    if (!string.Equals(existing, upgraded, StringComparison.Ordinal))
+                        File.WriteAllText(settingsFile, upgraded, new UTF8Encoding(false));
                 }
                 catch { }
             }
@@ -680,16 +1018,23 @@ namespace JavaFarmer.Plugin.NativeUI
             string stubsDir = Path.Combine(saveDir, ".javafarmer", "stubs");
             Directory.CreateDirectory(stubsDir);
 
-            WriteIfMissing(Path.Combine(stubsDir, "FarmBuiltins.java"),
+            string javaStubPath = Path.Combine(stubsDir, "FarmBuiltins.java");
+            const string javaStubContent =
 @"// JavaFarmer VS Code IntelliSense Stubs for Java (never executed by the game)
 public final class FarmBuiltins {
     public static final String North = ""North"", East = ""East"", South = ""South"", West = ""West"";
+    public enum Entities { Grass, Bush, Tree, Carrot, Pumpkin, Sunflower, Cactus, Hedge, Treasure, Apple, Dead_Pumpkin }
+    public enum Items { Hay, Wood, Carrot, Pumpkin, Power, Cactus, Gold, Bone, Water, Fertilizer, Weird_Substance }
+    public enum Grounds { Grassland, Soil }
+    public enum Hats { Straw_Hat, Brown_Hat, Gray_Hat, Green_Hat, Purple_Hat, Traffic_Cone, Dinosaur_Hat, Wizard_Hat, Sunflower_Hat, Carrot_Hat, Pumpkin_Hat, Cactus_Hat, Tree_Hat, Gold_Hat }
+    public enum Unlocks { Speed, Expand, Plant, Carrots, Watering, Trees, Sunflowers, Pumpkins, Polyculture, Mazes, Megafarm, Dinosaurs, Cactus, Fertilizer, Leaderboard }
     public static boolean canHarvest() { return false; }
     public static boolean harvest() { return false; }
     public static boolean plant(Object entity) { return false; }
     public static boolean move(String direction) { return false; }
     public static void till() {}
-    public static void useItem(Object item) {}
+    public static boolean useItem(Object item) { return false; }
+    public static boolean useItem(Object item, int n) { return false; }
     public static int getPosX() { return 0; }
     public static int getPosY() { return 0; }
     public static int getWorldSize() { return 6; }
@@ -698,9 +1043,20 @@ public final class FarmBuiltins {
     public static Object getEntityType() { return null; }
     public static Object getGroundType() { return null; }
     public static Object measure() { return null; }
+    public static Object measure(String direction) { return null; }
     public static Object getCompanion() { return null; }
+    public static boolean swap(String direction) { return false; }
     public static void clear() {}
     public static void doAFlip() {}
+    public static void petThePiggy() {}
+    public static void changeHat(Object hat) {}
+    public static Object spawnDrone(Runnable fn) { return null; }
+    public static Object waitFor(Object drone) { return null; }
+    public static boolean hasFinished(Object drone) { return true; }
+    public static int numDrones() { return 1; }
+    public static int maxDrones() { return 1; }
+    public static void print(Object value) {}
+    public static void quickPrint(Object value) {}
     public static final class FarmDB {
         public static int query(String sql) { return 0; }
         public static String scalar(String sql) { return """"; }
@@ -713,6 +1069,44 @@ public final class FarmBuiltins {
         public static double fetchNumber(String channel, String key) { return 0.0; }
     }
 }
+";
+            if (!File.Exists(javaStubPath) || File.ReadAllText(javaStubPath).IndexOf("enum Entities", StringComparison.Ordinal) < 0)
+                File.WriteAllText(javaStubPath, javaStubContent, new UTF8Encoding(false));
+
+            WriteIfMissing(Path.Combine(stubsDir, "farm_builtins.pyi"),
+@"# JavaFarmer IntelliSense Stubs for Python / Pylance
+from typing import Any
+North: str
+East: str
+South: str
+West: str
+class Entities:
+    Grass: Any; Bush: Any; Tree: Any; Carrot: Any; Pumpkin: Any; Sunflower: Any; Cactus: Any; Hedge: Any; Treasure: Any; Apple: Any
+class Items:
+    Hay: Any; Wood: Any; Carrot: Any; Pumpkin: Any; Power: Any; Cactus: Any; Gold: Any; Bone: Any; Water: Any; Fertilizer: Any; Weird_Substance: Any
+class Grounds:
+    Grassland: Any; Soil: Any
+def can_harvest() -> bool: ...
+def harvest() -> bool: ...
+def plant(entity: Any) -> bool: ...
+def move(direction: Any) -> bool: ...
+def till() -> None: ...
+def use_item(item: Any, n: int = 1) -> bool: ...
+def get_pos_x() -> int: ...
+def get_pos_y() -> int: ...
+def get_world_size() -> int: ...
+def get_water() -> float: ...
+def num_items(item: Any) -> int: ...
+def get_entity_type() -> Any: ...
+def get_ground_type() -> Any: ...
+def measure(direction: Any = None) -> Any: ...
+def get_companion() -> Any: ...
+def swap(direction: Any) -> bool: ...
+def clear() -> None: ...
+def do_a_flip() -> None: ...
+def pet_the_piggy() -> None: ...
+def change_hat(hat: Any) -> None: ...
+def quick_print(*args: Any) -> None: ...
 ");
 
             WriteIfMissing(Path.Combine(stubsDir, "farm_builtins.R"),

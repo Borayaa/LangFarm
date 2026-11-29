@@ -61,6 +61,8 @@ if ([string]::IsNullOrWhiteSpace($StudiosDir)) {
 Write-Host "==> Step 1/5: Preparing offline portable studios (VS Code + 14 ext, RStudio, R + tidyverse, Beekeeper x64)..." -ForegroundColor Cyan
 & (Join-Path $Root "scripts\setup-studios.ps1") -TargetDir $StudiosDir -ForcePortableRStudio
 if (-not (Test-Path (Join-Path $StudiosDir "vscode\Code.exe"))) { throw "Portable VS Code missing in $StudiosDir\vscode" }
+if (-not (Test-Path (Join-Path $StudiosDir "python\python.exe"))) { throw "Portable Python missing in $StudiosDir\python" }
+if (-not (Test-Path (Join-Path $StudiosDir "uv\uv.exe"))) { throw "Portable uv missing in $StudiosDir\uv" }
 if (-not ((Test-Path (Join-Path $StudiosDir "rstudio\rstudio.exe")) -or (Test-Path (Join-Path $StudiosDir "rstudio\bin\rstudio.exe")))) { throw "Portable RStudio missing in $StudiosDir\rstudio" }
 if (-not ((Test-Path (Join-Path $StudiosDir "r\bin\x64\Rterm.exe")) -or (Test-Path (Join-Path $StudiosDir "r\bin\x64\R.exe")) -or (Test-Path (Join-Path $StudiosDir "r\bin\R.exe")))) { throw "Portable R runtime missing in $StudiosDir\r" }
 if (-not (Get-ChildItem -Path (Join-Path $StudiosDir "vscode-extensions") -Directory -Filter "reditorsupport.r-syntax-*" -ErrorAction SilentlyContinue)) { throw "REditorSupport.r-syntax extension missing in $StudiosDir\vscode-extensions" }

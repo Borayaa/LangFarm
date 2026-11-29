@@ -5,9 +5,10 @@ Downloads and unpacks ALL real desktop studios directly into <target>/studios/ s
 scripts/build-exe.sh packs EVERYTHING into ONE single offline Windows .exe:
   1. Portable Visual Studio Code (Windows x64)
   2. ALL 14 official VS Code language extensions (.vsix unpacked + extensions.json)
-  3. Portable RStudio Desktop (Windows x64 zip from Posit)
-  4. Portable R for Windows + full CRAN Windows binary tree for tidyverse, DBI, RSQLite, jsonlite, languageserver
-  5. Portable Beekeeper Studio (Windows x64 portable .exe from GitHub releases, unpacked for instant boot)
+  3. Portable Python 3 (Windows x64 python-build-standalone) + Portable uv (Windows x64)
+  4. Portable RStudio Desktop (Windows x64 zip from Posit)
+  5. Portable R for Windows + full CRAN Windows binary tree for tidyverse, DBI, RSQLite, jsonlite, languageserver
+  6. Portable Beekeeper Studio (Windows x64 portable .exe from GitHub releases, unpacked for instant boot)
 """
 
 import argparse
@@ -21,6 +22,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,6 +38,8 @@ POSIT_RSTUDIO_PAGE_URL = "https://posit.co/download/rstudio-desktop/"
 CRAN_WIN_BASE_URL = "https://cran.r-project.org/bin/windows/base/"
 CRAN_CONTRIB_ROOT_URL = "https://cloud.r-project.org/bin/windows/contrib"
 BEEKEEPER_LATEST_API_URL = "https://api.github.com/repos/beekeeper-studio/beekeeper-studio/releases/latest"
+UV_LATEST_API_URL = "https://api.github.com/repos/astral-sh/uv/releases/latest"
+PYTHON_STANDALONE_API_URL = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest"
 
 VSCODE_EXTENSIONS = [
     ("ms-python", "python"),
@@ -154,6 +158,32 @@ def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path, strip_prefix: str = ""
 def extract_zip(zip_path: Path, dest_dir: Path) -> int:
     with zipfile.ZipFile(zip_path, "r") as zf:
         return safe_extract_zip(zf, dest_dir)
+
+
+def safe_extract_tar_gz(tar_path: Path, dest_dir: Path, strip_prefix: str = "") -> int:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
+    extracted = 0
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile() or member.issym() or member.islnk():
+                continue
+            name = member.name.lstrip("./")
+            if strip_prefix:
+                if not name.startswith(strip_prefix):
+                    continue
+                name = name[len(strip_prefix):]
+            out_path = _safe_target_path(dest_root, name)
+            if out_path is None:
+                continue
+            src_f = tf.extractfile(member)
+            if src_f is None:
+                continue
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with src_f, open(out_path, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+            extracted += 1
+    return extracted
 
 
 def extract_extension_version(folder_name: str, pub: str, name: str) -> str:
@@ -569,22 +599,107 @@ def fetch_beekeeper(studios: Path) -> None:
     unpack_beekeeper_portable(bk_exe, bk_dir)
 
 
+def select_uv_x64_asset(assets: list[dict]) -> dict | None:
+    for asset in assets:
+        name = str(asset.get("name") or "").lower()
+        if name.endswith(".zip") and "x86_64" in name and "windows" in name and "sha256" not in name:
+            return asset
+    return None
+
+
+def fetch_uv(studios: Path) -> None:
+    uv_dir = studios / "uv"
+    uv_dir.mkdir(parents=True, exist_ok=True)
+    uv_exe = uv_dir / "uv.exe"
+    if uv_exe.exists() and is_pe_x86_64(uv_exe):
+        emit_progress(44, "Portable uv (Windows x64) already present")
+        return
+    if uv_exe.exists():
+        uv_exe.unlink()
+    emit_progress(43, "Resolving latest portable uv (Windows x64)...")
+    rel = json.loads(http_get_bytes(UV_LATEST_API_URL).decode("utf-8"))
+    chosen = select_uv_x64_asset(rel.get("assets", []))
+    if chosen is None:
+        raise RuntimeError("Could not find Windows x64 uv zip asset in latest astral-sh/uv release")
+    tmp = studios / ".tmp-uv.zip"
+    try:
+        download_file(chosen["browser_download_url"], tmp, "Downloading portable uv (x64)", 43, 44)
+        extract_zip(tmp, uv_dir)
+        subdirs = [d for d in uv_dir.iterdir() if d.is_dir()]
+        if not uv_exe.exists() and len(subdirs) == 1 and (subdirs[0] / "uv.exe").exists():
+            nested = subdirs[0]
+            for child in list(nested.iterdir()):
+                shutil.move(str(child), str(uv_dir / child.name))
+            nested.rmdir()
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    if not uv_exe.exists() or not is_pe_x86_64(uv_exe):
+        raise RuntimeError(f"uv extraction did not produce a valid Windows x64 binary at {uv_exe}")
+
+
+def select_python_x64_asset(assets: list[dict]) -> dict | None:
+    candidates = []
+    for asset in assets:
+        name = str(asset.get("name") or "").lower()
+        if not name.endswith(".tar.gz"):
+            continue
+        if "x86_64-pc-windows-msvc" not in name or "install_only" not in name:
+            continue
+        if any(bad in name for bad in ("debug", "freethreaded", "noopt", "pgo+lto-full")):
+            continue
+        pref_ver = 0 if "cpython-3.12." in name else (1 if "cpython-3.13." in name else (2 if "cpython-3.11." in name else 3))
+        pref_strip = 0 if "install_only_stripped" in name else 1
+        candidates.append((pref_ver, pref_strip, name, asset))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates[0][3]
+
+
+def fetch_python(studios: Path) -> None:
+    py_dir = studios / "python"
+    py_dir.mkdir(parents=True, exist_ok=True)
+    py_exe = py_dir / "python.exe"
+    if py_exe.exists() and is_pe_x86_64(py_exe):
+        emit_progress(45, "Portable Python (Windows x64) already present")
+        return
+    if py_exe.exists():
+        py_exe.unlink()
+    emit_progress(44, "Resolving latest portable Python (Windows x64)...")
+    rel = json.loads(http_get_bytes(PYTHON_STANDALONE_API_URL).decode("utf-8"))
+    chosen = select_python_x64_asset(rel.get("assets", []))
+    if chosen is None:
+        raise RuntimeError("Could not find Windows x64 install_only Python archive in latest python-build-standalone release")
+    tmp = studios / ".tmp-python.tar.gz"
+    try:
+        download_file(chosen["browser_download_url"], tmp, "Downloading portable Python (x64)", 44, 45)
+        safe_extract_tar_gz(tmp, py_dir, strip_prefix="python/")
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    if not py_exe.exists() or not is_pe_x86_64(py_exe):
+        raise RuntimeError(f"Python extraction did not produce a valid Windows x64 binary at {py_exe}")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fetch all portable Windows studios for JavaFarmer single-.exe packaging.")
     ap.add_argument("--target", default="studios", help="Output studios/ directory")
     args = ap.parse_args(argv)
 
     studios = Path(args.target).resolve()
-    for sub in ("vscode", "vscode-data", "vscode-extensions", "rstudio", "rstudio-data", "r", "r-library", "beekeeper", "beekeeper-data"):
+    for sub in ("vscode", "vscode-data", "vscode-extensions", "python", "uv", "rstudio", "rstudio-data", "r", "r-library", "beekeeper", "beekeeper-data"):
         (studios / sub).mkdir(parents=True, exist_ok=True)
 
     fetch_vscode(studios)
     fetch_vscode_extensions(studios)
+    fetch_uv(studios)
+    fetch_python(studios)
     fetch_rstudio(studios)
     fetch_portable_r_and_tidyverse(studios)
     fetch_beekeeper(studios)
 
-    emit_progress(100, "All portable studios (VS Code + 14 ext, RStudio + R + tidyverse, Beekeeper) are ready!")
+    emit_progress(100, "All portable studios (VS Code + 14 ext, Python + uv, RStudio + R + tidyverse, Beekeeper) are ready!")
     return 0
 
 

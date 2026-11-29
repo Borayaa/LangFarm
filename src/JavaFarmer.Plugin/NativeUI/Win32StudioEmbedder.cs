@@ -660,6 +660,12 @@ namespace JavaFarmer.Plugin.NativeUI
                     CreateNoWindow = exePath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
                 };
 
+                if (kind == StudioScreenKind.VSCode)
+                {
+                    StudioWorkspaceSync.EnsureVsCodeUserSettings(StudioWorkspaceSync.GetVsCodeUserDataDir());
+                    StudioWorkspaceSync.EnsureJavaFarmerVsCodeExtension(StudioWorkspaceSync.GetVsCodeExtensionsDir());
+                }
+
                 if (!useShell)
                 {
                     bool isWine = IsRunningUnderWine();
@@ -669,6 +675,9 @@ namespace JavaFarmer.Plugin.NativeUI
                     string bundledR = StudioWorkspaceSync.GetBundledRHomeDir();
                     string rBinDir = StudioWorkspaceSync.GetBundledRBinDir();
                     string bundledRLib = StudioWorkspaceSync.GetBundledRLibraryDir();
+                    string bundledPyDir = StudioWorkspaceSync.GetBundledPythonDir();
+                    string bundledPyExe = StudioWorkspaceSync.GetBundledPythonExePath();
+                    string bundledUvDir = StudioWorkspaceSync.GetBundledUvDir();
 
                     if (kind == StudioScreenKind.RStudio || kind == StudioScreenKind.VSCode)
                     {
@@ -676,13 +685,40 @@ namespace JavaFarmer.Plugin.NativeUI
                             psi.EnvironmentVariables["R_HOME"] = bundledR;
                         if (!string.IsNullOrEmpty(bundledRLib))
                             psi.EnvironmentVariables["R_LIBS_USER"] = bundledRLib;
+
+                        var prependDirs = new List<string>();
+                        if (!string.IsNullOrEmpty(bundledPyDir))
+                        {
+                            prependDirs.Add(bundledPyDir);
+                            string pyScripts = Path.Combine(bundledPyDir, "Scripts");
+                            if (Directory.Exists(pyScripts)) prependDirs.Add(pyScripts);
+                        }
+                        if (!string.IsNullOrEmpty(bundledUvDir))
+                            prependDirs.Add(bundledUvDir);
                         if (!string.IsNullOrEmpty(rBinDir))
+                            prependDirs.Add(rBinDir);
+
+                        if (prependDirs.Count > 0)
                         {
                             string existingPath = psi.EnvironmentVariables.ContainsKey("PATH")
                                 ? psi.EnvironmentVariables["PATH"]
                                 : (Environment.GetEnvironmentVariable("PATH") ?? "");
-                            if (existingPath.IndexOf(rBinDir, StringComparison.OrdinalIgnoreCase) < 0)
-                                psi.EnvironmentVariables["PATH"] = rBinDir + Path.PathSeparator + existingPath;
+                            var toAdd = new List<string>();
+                            foreach (var d in prependDirs)
+                            {
+                                if (existingPath.IndexOf(d, StringComparison.OrdinalIgnoreCase) < 0)
+                                    toAdd.Add(d);
+                            }
+                            if (toAdd.Count > 0)
+                                psi.EnvironmentVariables["PATH"] = string.Join(Path.PathSeparator.ToString(), toAdd) + Path.PathSeparator + existingPath;
+                        }
+
+                        if (!string.IsNullOrEmpty(bundledPyExe))
+                        {
+                            psi.EnvironmentVariables["UV_PYTHON"] = bundledPyExe;
+                            psi.EnvironmentVariables["UV_PYTHON_DOWNLOADS"] = "never";
+                            psi.EnvironmentVariables["RETICULATE_PYTHON"] = bundledPyExe;
+                            psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
                         }
                     }
 
